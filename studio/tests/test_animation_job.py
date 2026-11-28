@@ -172,6 +172,71 @@ class KaggleRun(unittest.TestCase):
                 K.api({'KAGGLE_API_TOKEN': 'KGAT_example'})
 
 
+class NoKaggle:
+    """An import finder that makes the kaggle package unimportable, as on a host that lacks it."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name.split('.')[0] == 'kaggle':
+            raise ModuleNotFoundError(f'No module named {name!r}', name=name)
+        return None
+
+
+class KaggleTool(unittest.TestCase):
+    """Loading Kaggle's client on a host that may not have installed the updated requirements yet."""
+
+    def without_kaggle(self):
+        blocker = NoKaggle()
+        for patch in (mock.patch.dict(sys.modules), mock.patch.object(sys, 'meta_path', [blocker] + sys.meta_path),
+                      mock.patch.object(sys, 'path', list(sys.path))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name in [n for n in sys.modules if n.split('.')[0] == 'kaggle']:
+            del sys.modules[name]
+        return blocker
+
+    def test_missing_package_is_installed_once_into_a_temporary_folder(self):
+        blocker, calls = self.without_kaggle(), []
+
+        def fake_install(command, **kwargs):
+            if '--target' not in command:                            # "is pip there?" check
+                return types.SimpleNamespace(returncode=0, stdout='pip 24', stderr='')
+            calls.append(command)
+            target = Path(command[command.index('--target') + 1])
+            (target / 'kaggle' / 'api').mkdir(parents=True)
+            (target / 'kaggle' / '__init__.py').write_text('', encoding='utf-8')
+            (target / 'kaggle' / 'api' / '__init__.py').write_text('', encoding='utf-8')
+            (target / 'kaggle' / 'api' / 'kaggle_api_extended.py').write_text('class KaggleApi:\n    pass\n', encoding='utf-8')
+            sys.meta_path.remove(blocker)                            # importable now, as after a real install
+            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+        with TemporaryDirectory() as tmp:
+            found = K.load_kaggle(log=lambda m: None, target=Path(tmp) / 'packages', run=fake_install)
+            self.assertEqual(found.__name__, 'KaggleApi')
+        self.assertEqual(len(calls), 1)
+        self.assertIn('kaggle>=2.2,<3', calls[0])
+
+    def test_other_import_problems_name_the_versions_on_the_server(self):
+        broken = {'kaggle': types.ModuleType('kaggle'), 'kaggle.api': types.ModuleType('kaggle.api'),
+                  'kaggle.api.kaggle_api_extended': None}
+        with mock.patch.dict(sys.modules, broken):
+            with self.assertRaisesRegex(RuntimeError, r'failed to load: .*\(kaggle (missing|[\d.]+), kagglesdk'):
+                K.load_kaggle(log=lambda m: None, run=lambda *a, **k: self.fail('should not install'))
+
+    def test_a_failed_install_says_why(self):
+        refused = types.SimpleNamespace(returncode=1, stdout='', stderr='ERROR: No matching distribution found for kaggle')
+        seen = []
+
+        def no_pip_then_refused(command, **kwargs):                  # no pip: ensurepip is tried, then the install
+            seen.append(command[1:4])
+            return refused
+
+        self.without_kaggle()
+        with TemporaryDirectory() as tmp, mock.patch.object(K.shutil, 'which', lambda name: None):
+            with self.assertRaisesRegex(RuntimeError, 'could not be installed: .*No matching distribution'):
+                K.load_kaggle(log=lambda m: None, target=Path(tmp), run=no_pip_then_refused)
+        self.assertEqual([c[1] for c in seen], ['pip', 'ensurepip', 'pip'])
+
+
 class Queue(unittest.TestCase):
     def test_output_style_travels_with_the_job_and_changes_its_fingerprint(self):
         from pipeline.job_queue import SAFE_CONFIG

@@ -41,15 +41,23 @@ def run_animation(folder, text, config, checkpoint, store, remote):
     out = folder / 'animation'
     backend = config.get('RENDER_BACKEND', 'kaggle')
     quality = config.get('RENDER_QUALITY', 'final')
+    progress = lambda m: checkpoint('rendering', detail=m)
     if backend == 'kaggle':
         from . import kaggle_backend
-        render = kaggle_backend.renderer(config, log=lambda m: checkpoint('rendering', detail=m))
+
+        def render(plan, plan_path, renders, quality, _log):
+            store.upload(plan_path, remote)                 # the scene plan can be reviewed while the shots render
+            return kaggle_backend.render_kaggle(plan, plan_path, renders, quality, progress, config)
     else:
         render = None
     checkpoint('rendering', detail=f'Rendering 3D shots ({backend}, {quality}).')
     title = (text.strip().splitlines() or ['Protocol'])[0][:80]
-    report = J.build([(s.number, s.text) for s in steps], out, title, narration_files=wavs, gateway=gateway,
-                     quality=quality, backend=backend, log=lambda m: checkpoint('rendering', detail=m), renderer=render)
+    try:
+        report = J.build([(s.number, s.text) for s in steps], out, title, narration_files=wavs, gateway=gateway,
+                         quality=quality, backend=backend, log=progress, renderer=render)
+    except (RuntimeError, TimeoutError) as error:           # render-stage messages are ours: they say what to fix
+        checkpoint('rendering', detail=f'Stopped: {str(error)[:400]}')
+        raise
     package = out / 'package'
     shutil.copyfile(package / 'preview.mp4', folder / 'preview.mp4')
     shutil.copyfile(package / 'editable-package.zip', folder / 'editable-package.zip')
