@@ -15,5 +15,6 @@ torch>=2.6 ; platform_system != "Linux" or platform_machine != "x86_64" or pytho
 joblib>=1.4,<2
 pandas>=2.2,<3
 imageio-ffmpeg>=0.6,<0.7
+kaggle>=2.2,<3
 Pillow>=11,<13
 

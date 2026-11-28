@@ -1,0 +1,70 @@
+"""Studio worker stage for OUTPUT_STYLE = animation_3d: script -> narration (ElevenLabs, per step) -> 3D video package.
+
+Called from pipeline.runner.run() once the job folder and Drive output folder exist. Footage matching is skipped: the
+3D shots are planned from the script, so the job is shorter. Outputs keep the Studio names (preview.mp4,
+editable-package.zip, report.json) so downloads and the status page work unchanged.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from . import job as J
+
+
+def run_animation(folder, text, config, checkpoint, store, remote):
+    from jove_visualizer.script_parser import parse_steps_from_text
+    from pipeline.providers import ModelGateway
+    from pipeline.runner import prepare_narration, write_json
+
+    folder = Path(folder)
+    steps = parse_steps_from_text(text)
+    if not steps:
+        raise ValueError('No numbered script steps found')
+    if len(steps) > 20:
+        raise ValueError('Pilot limit: 20 script steps')
+    checkpoint('narration', detail=f'Generating narration for {len(steps)} steps.', output_style='animation_3d')
+    voice = config['voice']
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda a: prepare_narration(folder, a[1], a[0], voice, config['ELEVENLABS_API_KEY']),
+                                enumerate(steps)))
+    for _, path, _, generated in results:
+        if generated:
+            store.upload(path, remote)
+    wavs = [path for _, path, _, _ in sorted(results)]
+    checkpoint('scene_plan', detail='Planning the 3D scenes from the script.')
+    gateway = ModelGateway(config['OPENAI_API_KEY'], config.get('VISION_MODEL', 'gpt-4.1-mini'), 6,
+                           cache_dir=folder / 'planner-cache')
+    out = folder / 'animation'
+    backend = config.get('RENDER_BACKEND', 'kaggle')
+    quality = config.get('RENDER_QUALITY', 'final')
+    if backend == 'kaggle':
+        from . import kaggle_backend
+        render = kaggle_backend.renderer(config, log=lambda m: checkpoint('rendering', detail=m))
+    else:
+        render = None
+    checkpoint('rendering', detail=f'Rendering 3D shots ({backend}, {quality}).')
+    title = (text.strip().splitlines() or ['Protocol'])[0][:80]
+    report = J.build([(s.number, s.text) for s in steps], out, title, narration_files=wavs, gateway=gateway,
+                     quality=quality, backend=backend, log=lambda m: checkpoint('rendering', detail=m), renderer=render)
+    package = out / 'package'
+    shutil.copyfile(package / 'preview.mp4', folder / 'preview.mp4')
+    shutil.copyfile(package / 'editable-package.zip', folder / 'editable-package.zip')
+    write_json(folder / 'report.json', report)
+    review = ['# 3D animation review', '', 'Publication is not approved. A scientist must review every shot.', '']
+    for i in report['issues']:
+        review.append(f"- Step {i['step']}: {i['issue']}" if i.get('step') else f"- {i['issue']}")
+    if not report['issues']:
+        review.append('- No technical issues found. Scientific review is still required.')
+    (folder / 'review.md').write_text('\n'.join(review) + '\n', encoding='utf-8')
+    for name in ('preview.mp4', 'editable-package.zip', 'report.json', 'review.md'):
+        store.upload(folder / name, remote)
+    store.upload(out / 'plan.json', remote)
+    checkpoint('review', 'needs_review', output_style='animation_3d', verification=report['outputs'],
+               detail=f"3D video rendered: {report['shots']} shots, {report['video_seconds']} s, "
+                      f"{report['total_seconds'] / 60:.1f} min. Scientific review is required before use.",
+               issues=report['issues'], processing_status='complete', technical_status='rendered',
+               scientific_status='human_review_required')
