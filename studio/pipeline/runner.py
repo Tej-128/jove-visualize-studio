@@ -302,6 +302,11 @@ def run(folder,owner,text,config):
         remote=state.get('output_folder_id') or store.folder(config['OUTPUT_FOLDER_ID'],'job-'+state['id'])
         store.upload(folder/'input.txt',remote)
         checkpoint('library',output_folder_id=remote)
+        if config.get('OUTPUT_STYLE')=='animation_3d':
+            # 3D animation is planned from the script itself: no footage library or matching is needed.
+            from animation.studio_job import run_animation
+            run_animation(folder,text,config,checkpoint,store,remote)
+            return
         library=Library.from_folder(store,config['LIBRARY_FOLDER_ID'],folder.parent/'library-cache')
         settings=load_settings(VENDOR/'config.json')
         settings.openai_model=config.get('TEXT_MODEL','gpt-5-mini')

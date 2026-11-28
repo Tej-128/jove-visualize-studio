@@ -59,6 +59,8 @@ def settings():
                MAX_VISION_CALLS=int(st.secrets.get('MAX_VISION_CALLS',80)),ENGINE_BUILD=runtime.revision)
     cfg['HOSTED_SHORTLIST'] = True
     cfg['ALLOW_AI_ILLUSTRATIONS'] = False
+    for key in ('RENDER_BACKEND','KAGGLE_API_TOKEN','KAGGLE_USERNAME','KAGGLE_KEY','RENDER_QUALITY'):   # 3D animation (worker-side secrets)
+        if key in st.secrets:cfg[key]=st.secrets[key]
     return cfg
 
 with st.sidebar:
@@ -78,11 +80,17 @@ with tabs[0]:
     if not profiles:
         st.warning('Configure at least one approved voice profile in secure settings.');st.stop()
     profile=st.selectbox('Approved voice profile',list(profiles))
-    st.caption('Only the script is required. The app finds footage, generates narration and produces a review edit. Any uncertain visuals or substantial timing changes are flagged.')
+    style=st.radio('Output',['Footage review draft','3D animation'],horizontal=True,
+                   help='3D animation plans and renders JoVE-style 3D scenes from the script; no footage is used.')
+    if style=='3D animation':
+        st.caption('Only the script is required. The app generates narration, plans a 3D scene for every step, renders it and delivers an MP4 with a Premiere project. Fallback shots and technical problems are flagged for review.')
+    else:
+        st.caption('Only the script is required. The app finds footage, generates narration and produces a review edit. Any uncertain visuals or substantial timing changes are flagged.')
     consent=st.checkbox('Generate using the configured existing credits and approved private processing services.')
     if st.button('Generate video draft',type='primary',disabled=not consent):
         try:
             config=settings();config['voice']=dict(profiles[profile])
+            if style=='3D animation':config['OUTPUT_STYLE']='animation_3d'
             if script_url:
                 match=re.fullmatch(r'https://(?:docs\.google\.com/document/d/|drive\.google\.com/file/d/)([A-Za-z0-9_-]+)(?:/[^\s]*)?',script_url.strip())
                 if not match:raise ValueError('Use a Google Docs or Drive file link.')
