@@ -12,9 +12,15 @@ titles or captions.
 from __future__ import annotations
 
 import base64
+import importlib
+import importlib.metadata as metadata
 import io
 import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -93,7 +99,51 @@ def notebook_source(plan, quality='final'):
             .replace('__SHOTS__', repr(shots)).replace('__QUALITY__', repr(QUALITY[quality])))
 
 
-def api(config=None):
+def installed(*names):
+    """'kaggle 2.2.5, kagglesdk missing, ...': what the server really has, for error messages."""
+    found = []
+    for name in names:
+        try:
+            found.append(f'{name} {metadata.version(name)}')
+        except metadata.PackageNotFoundError:
+            found.append(f'{name} missing')
+    return ', '.join(found)
+
+
+def load_kaggle(log=print, target=None, run=subprocess.run):
+    """The KaggleApi class. A host that has not installed the updated requirements gets the package once, into a
+    temporary folder; any other import problem is reported with the versions the server has."""
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+        return KaggleApi
+    except ImportError as error:
+        problem = error
+    if getattr(problem, 'name', None) != 'kaggle':
+        raise RuntimeError(f'Kaggle tool failed to load: {problem} '
+                           f'({installed("kaggle", "kagglesdk", "protobuf", "requests")})') from problem
+    target = Path(target or Path(tempfile.gettempdir()) / 'studio-kaggle')
+    log('Installing the Kaggle tool on this server (first 3D job on a fresh host)')
+    uv = shutil.which('uv')
+    if uv:
+        command = [uv, 'pip', 'install', '--python', sys.executable]
+    else:
+        if run([sys.executable, '-m', 'pip', '--version'], capture_output=True, text=True, timeout=60).returncode != 0:
+            run([sys.executable, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
+        command = [sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--upgrade']
+    done = run(command + ['--target', str(target), 'kaggle>=2.2,<3'], capture_output=True, text=True, timeout=600)
+    if done.returncode != 0:
+        tail = ' '.join((done.stderr or done.stdout or '').split())[-300:]
+        raise RuntimeError(f'Kaggle tool is not installed on this server and could not be installed: {tail}') from problem
+    sys.path.insert(0, str(target))
+    importlib.invalidate_caches()
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+    except ImportError as error:
+        raise RuntimeError(f'Kaggle tool failed to load after installing it: {error}') from error
+    return KaggleApi
+
+
+def api(config=None, log=print):
     """Signed-in KaggleApi. Credentials from the job settings go into this process's environment only."""
     config = config or {}
     token = str(config.get('KAGGLE_API_TOKEN') or '').strip()
@@ -102,10 +152,7 @@ def api(config=None):
     elif config.get('KAGGLE_USERNAME') and config.get('KAGGLE_KEY'):
         os.environ['KAGGLE_USERNAME'] = str(config['KAGGLE_USERNAME']).strip()
         os.environ['KAGGLE_KEY'] = str(config['KAGGLE_KEY']).strip()
-    try:
-        from kaggle.api.kaggle_api_extended import KaggleApi
-    except ImportError as error:
-        raise RuntimeError('The kaggle package is not installed on this server (see requirements.txt).') from error
+    KaggleApi = load_kaggle(log)
     k = KaggleApi()
     try:
         k.authenticate()
@@ -145,7 +192,7 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
                   timeout=3 * 3600, client=None):
     """Render every shot on Kaggle; frames land in renders/step-<id>. Returns per-shot results like render_local."""
     config = config or {}
-    k = client or api(config)
+    k = client or api(config, log)
     user = (getattr(k, 'config_values', None) or {}).get('username') or config.get('KAGGLE_USERNAME')
     if not user:
         raise RuntimeError('Kaggle sign-in gave no username. Add KAGGLE_USERNAME to the app secrets.')
