@@ -1,13 +1,15 @@
-"""Render helper queue: Studio submits a job, a helper on a GPU computer claims and renders it, Studio collects the
-shots. Blender is replaced by a stand-in that writes frames."""
+"""Render helper queue: Studio submits a job, helpers on any computers claim and render its shots (several helpers
+share one job), Studio collects the shots. Blender is replaced by a stand-in that writes frames."""
 import json
 import shutil
+import threading
 import time
 import types
 import unittest
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from animation import helper as H
 from animation import plan as P
@@ -36,59 +38,80 @@ class FolderStore:
 def small_plan():
     plan, _ = P.validate({'title': 'Test', 'steps': [
         {'step': 1, 'text': 'Add 100 uL to each well.', 'template': 'fill_plate'},
-        {'step': 2, 'text': 'Seal and incubate.', 'template': 'seal_plate'}]})
-    return P.assign_frames(plan, [(0.0, 2.0), (2.0, 3.0)])
+        {'step': 2, 'text': 'Seal and incubate.', 'template': 'seal_plate'},
+        {'step': 3, 'text': 'Wash.', 'template': 'wash_plate'}]})
+    return P.assign_frames(plan, [(0.0, 2.0), (2.0, 3.0), (3.0, 4.0)])
 
 
-def fake_blender(cmd, env=None, stdout=None, stderr=None):
-    """Writes a few JPEG-named frames and a meta.json where the engine would."""
-    out = Path(cmd[cmd.index('--out') + 1])
-    for i in range(3):
-        (out / f'f_{i + 1:04d}.jpg').write_bytes(b'jpeg')
-    (out / 'meta.json').write_text(json.dumps({'frames': 3}), encoding='utf-8')
-    return types.SimpleNamespace(returncode=0)
+class FakeBlender:
+    """Writes a few frames and a meta.json where the engine would; counts the shots it rendered."""
+
+    def __init__(self):
+        self.shots, self.lock = [], threading.Lock()
+
+    def __call__(self, cmd, env=None, stdout=None, stderr=None):
+        out = Path(cmd[cmd.index('--out') + 1])
+        with self.lock:
+            self.shots.append(cmd[cmd.index('--step') + 1])
+        for i in range(3):
+            (out / f'f_{i + 1:04d}.jpg').write_bytes(b'jpeg')
+        (out / 'meta.json').write_text(json.dumps({'frames': 3}), encoding='utf-8')
+        return types.SimpleNamespace(returncode=0)
 
 
+@mock.patch.object(H, 'SETTLE', 0.01)
 class Queue(unittest.TestCase):
     def test_submit_render_and_collect(self):
         plan = small_plan()
         with TemporaryDirectory() as tmp:
-            tmp, store = Path(tmp), FolderStore()
+            tmp, store, blender = Path(tmp), FolderStore(), FakeBlender()
             outputs = tmp / 'outputs'
             outputs.mkdir()
             folder_id = H.submit(store, str(outputs), 'job-abc-1', plan, 'final', tmp / 'work')
             job = Path(folder_id)
             request = json.loads((job / 'request.json').read_text(encoding='utf-8'))
             self.assertEqual(request['quality'], 'final')
-            self.assertEqual(sorted(s for s, _ in request['shots']), ['01', '02'])
             with zipfile.ZipFile(job / 'code.zip') as z:
                 sent = json.loads(z.read('plan.json'))
                 self.assertIn('engine.py', z.namelist())
             self.assertNotIn('Add 100 uL', json.dumps(sent))                      # no script text leaves Studio
+            self.assertEqual(len(H.free_shots(outputs / H.QUEUE)), 3)
 
-            self.assertEqual(H.pending(outputs / H.QUEUE), [job])
-            results = H.render_job(job, 'blender', 'test-helper', log=lambda *a: None, run=fake_blender)
-            self.assertEqual(sorted(r['id'] for r in results), ['01', '02'])
-            self.assertEqual(H.pending(outputs / H.QUEUE), [])                     # done jobs are not taken again
-            claim = json.loads((job / 'claim.json').read_text(encoding='utf-8'))
-            self.assertEqual(claim['worker'], 'test-helper')
+            H.work(outputs, 'blender', 'laptop', poll=0, once=True, log=lambda *a: None, run=blender)
+            self.assertEqual(sorted(blender.shots), ['01', '02', '03'])
+            self.assertEqual(H.free_shots(outputs / H.QUEUE), [])                  # done shots are not taken again
 
-            seen = []
-            got = H.wait(store, folder_id, plan, tmp / 'renders', log=seen.append, poll=0)
-            self.assertTrue(all(r['code'] == 0 for r in got))
-            for sid in ('01', '02'):
+            got = H.wait(store, folder_id, plan, tmp / 'renders', log=lambda m: None, poll=0)
+            self.assertEqual([r['id'] for r in got], ['01', '02', '03'])
+            self.assertTrue(all(r['code'] == 0 and r['helper'] == 'laptop' for r in got))
+            for sid in ('01', '02', '03'):
                 self.assertEqual(len(list((tmp / 'renders' / f'step-{sid}').glob('f_*.jpg'))), 3)
 
-    def test_a_helper_that_stopped_hands_the_job_to_the_next_one(self):
+    def test_two_helpers_share_one_job_and_render_each_shot_once(self):
+        plan = small_plan()
+        with TemporaryDirectory() as tmp:
+            tmp, store, blender = Path(tmp), FolderStore(), FakeBlender()
+            outputs = tmp / 'outputs'
+            outputs.mkdir()
+            H.submit(store, str(outputs), 'job-shared', plan, 'final', tmp / 'work')
+            helpers = [threading.Thread(target=H.work, args=(outputs, 'blender', name),
+                                        kwargs=dict(poll=0, once=True, log=lambda *a: None, run=blender))
+                       for name in ('laptop', 'colab')]
+            [t.start() for t in helpers]
+            [t.join() for t in helpers]
+            self.assertEqual(sorted(set(blender.shots)), ['01', '02', '03'])
+            self.assertEqual(H.free_shots(outputs / H.QUEUE), [])
+
+    def test_a_helper_that_stopped_hands_its_shot_to_the_next_one(self):
         with TemporaryDirectory() as tmp:
             job = Path(tmp) / H.QUEUE / 'job-x'
             job.mkdir(parents=True)
-            for name in ('request.json', 'code.zip'):
-                (job / name).write_text('{}', encoding='utf-8')
-            (job / 'claim.json').write_text(json.dumps({'heartbeat': time.time()}), encoding='utf-8')
-            self.assertEqual(H.pending(Path(tmp) / H.QUEUE), [])                   # someone is on it
-            (job / 'claim.json').write_text(json.dumps({'heartbeat': time.time() - H.STALE - 5}), encoding='utf-8')
-            self.assertEqual(H.pending(Path(tmp) / H.QUEUE), [job])                # silent too long: free again
+            (job / 'request.json').write_text(json.dumps({'shots': [['01', 10]]}), encoding='utf-8')
+            (job / 'code.zip').write_bytes(b'zip')
+            (job / 'claim-01.json').write_text(json.dumps({'heartbeat': time.time()}), encoding='utf-8')
+            self.assertEqual(H.free_shots(Path(tmp) / H.QUEUE), [])                # someone is on it
+            (job / 'claim-01.json').write_text(json.dumps({'heartbeat': time.time() - H.STALE - 5}), encoding='utf-8')
+            self.assertEqual(H.free_shots(Path(tmp) / H.QUEUE), [(job, '01', 10)])  # silent too long: free again
 
     def test_waiting_says_what_to_do_when_no_helper_is_running(self):
         plan = small_plan()
