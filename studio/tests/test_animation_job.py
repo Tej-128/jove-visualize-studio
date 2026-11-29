@@ -172,55 +172,92 @@ class KaggleRun(unittest.TestCase):
                 K.api({'KAGGLE_API_TOKEN': 'KGAT_example'})
 
 
-class NoKaggle:
-    """An import finder that makes the kaggle package unimportable, as on a host that lacks it."""
+class Block:
+    """An import finder that makes the named top-level modules unimportable, as on a host that lacks them."""
+
+    def __init__(self, *names):
+        self.names = set(names)
 
     def find_spec(self, name, path=None, target=None):
-        if name.split('.')[0] == 'kaggle':
+        if name.split('.')[0] in self.names:
             raise ModuleNotFoundError(f'No module named {name!r}', name=name)
         return None
 
 
-class KaggleTool(unittest.TestCase):
-    """Loading Kaggle's client on a host that may not have installed the updated requirements yet."""
+def fake_kaggle(folder, first_line=''):
+    """A stand-in kaggle package on disk whose client module runs `first_line` before defining KaggleApi."""
+    (folder / 'kaggle' / 'api').mkdir(parents=True, exist_ok=True)
+    (folder / 'kaggle' / '__init__.py').write_text('', encoding='utf-8')
+    (folder / 'kaggle' / 'api' / '__init__.py').write_text('', encoding='utf-8')
+    (folder / 'kaggle' / 'api' / 'kaggle_api_extended.py').write_text(f'{first_line}\nclass KaggleApi:\n    pass\n',
+                                                                       encoding='utf-8')
 
-    def without_kaggle(self):
-        blocker = NoKaggle()
+
+OK = types.SimpleNamespace(returncode=0, stdout='', stderr='')
+
+
+class KaggleTool(unittest.TestCase):
+    """Loading Kaggle's client on a host that lacks it, or lacks a helper it imports (six, in kaggle 2.2.5)."""
+
+    def host(self, *missing):
+        """Isolated imports for one test: the named modules are unimportable until a fake install provides them."""
+        blocker = Block(*missing)
         for patch in (mock.patch.dict(sys.modules), mock.patch.object(sys, 'meta_path', [blocker] + sys.meta_path),
                       mock.patch.object(sys, 'path', list(sys.path))):
             patch.start()
             self.addCleanup(patch.stop)
+        for name in [n for n in sys.modules if n.split('.')[0] in {'kaggle', *missing}]:
+            del sys.modules[name]
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        return blocker, folder
+
+    def installs(self, blocker, calls):
+        """A fake installer: records each package and makes it importable from the --target folder."""
+        def run(command, **kwargs):
+            if '--target' not in command:                            # "is pip there?" check
+                return OK
+            package, target = command[-1], Path(command[command.index('--target') + 1])
+            calls.append(package)
+            if package.startswith('kaggle'):
+                fake_kaggle(target)
+                blocker.names.discard('kaggle')
+            else:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / f'{package}.py').write_text('', encoding='utf-8')
+                blocker.names.discard(package)
+            return OK
+        return run
+
+    def test_missing_client_is_installed_once_into_a_temporary_folder(self):
+        blocker, folder = self.host('kaggle')
+        calls = []
+        found = K.load_kaggle(log=lambda m: None, target=folder / 'packages', run=self.installs(blocker, calls))
+        self.assertEqual(found.__name__, 'KaggleApi')
+        self.assertEqual(calls, ['kaggle>=2.2,<3'])
+
+    def test_a_missing_helper_like_six_is_installed_and_the_client_loads(self):
+        blocker, folder = self.host('six')                        # the client is there, six is not: the real failure
+        fake_kaggle(folder / 'site', 'import six')
+        sys.path.insert(0, str(folder / 'site'))
+        calls = []
+        found = K.load_kaggle(log=lambda m: None, target=folder / 'packages', run=self.installs(blocker, calls))
+        self.assertEqual(found.__name__, 'KaggleApi')
+        self.assertEqual(calls, ['six'])
+
+    def test_unknown_modules_are_never_installed_and_other_problems_name_the_versions(self):
+        _, folder = self.host()
+        never = lambda *a, **k: self.fail('should not install')
+        fake_kaggle(folder / 'unknown', 'import leftpad_lookalike')
+        sys.path.insert(0, str(folder / 'unknown'))
+        with self.assertRaisesRegex(RuntimeError, r"No module named 'leftpad_lookalike' \(kaggle (missing|[\d.]+), kagglesdk"):
+            K.load_kaggle(log=lambda m: None, target=folder / 'packages', run=never)
+        sys.path.remove(str(folder / 'unknown'))
         for name in [n for n in sys.modules if n.split('.')[0] == 'kaggle']:
             del sys.modules[name]
-        return blocker
-
-    def test_missing_package_is_installed_once_into_a_temporary_folder(self):
-        blocker, calls = self.without_kaggle(), []
-
-        def fake_install(command, **kwargs):
-            if '--target' not in command:                            # "is pip there?" check
-                return types.SimpleNamespace(returncode=0, stdout='pip 24', stderr='')
-            calls.append(command)
-            target = Path(command[command.index('--target') + 1])
-            (target / 'kaggle' / 'api').mkdir(parents=True)
-            (target / 'kaggle' / '__init__.py').write_text('', encoding='utf-8')
-            (target / 'kaggle' / 'api' / '__init__.py').write_text('', encoding='utf-8')
-            (target / 'kaggle' / 'api' / 'kaggle_api_extended.py').write_text('class KaggleApi:\n    pass\n', encoding='utf-8')
-            sys.meta_path.remove(blocker)                            # importable now, as after a real install
-            return types.SimpleNamespace(returncode=0, stdout='', stderr='')
-
-        with TemporaryDirectory() as tmp:
-            found = K.load_kaggle(log=lambda m: None, target=Path(tmp) / 'packages', run=fake_install)
-            self.assertEqual(found.__name__, 'KaggleApi')
-        self.assertEqual(len(calls), 1)
-        self.assertIn('kaggle>=2.2,<3', calls[0])
-
-    def test_other_import_problems_name_the_versions_on_the_server(self):
-        broken = {'kaggle': types.ModuleType('kaggle'), 'kaggle.api': types.ModuleType('kaggle.api'),
-                  'kaggle.api.kaggle_api_extended': None}
-        with mock.patch.dict(sys.modules, broken):
-            with self.assertRaisesRegex(RuntimeError, r'failed to load: .*\(kaggle (missing|[\d.]+), kagglesdk'):
-                K.load_kaggle(log=lambda m: None, run=lambda *a, **k: self.fail('should not install'))
+        fake_kaggle(folder / 'broken', 'from json import does_not_exist')
+        sys.path.insert(0, str(folder / 'broken'))
+        with self.assertRaisesRegex(RuntimeError, r"cannot import name 'does_not_exist'.*\(kaggle"):
+            K.load_kaggle(log=lambda m: None, target=folder / 'packages', run=never)
 
     def test_a_failed_install_says_why(self):
         refused = types.SimpleNamespace(returncode=1, stdout='', stderr='ERROR: No matching distribution found for kaggle')
@@ -230,10 +267,10 @@ class KaggleTool(unittest.TestCase):
             seen.append(command[1:4])
             return refused
 
-        self.without_kaggle()
-        with TemporaryDirectory() as tmp, mock.patch.object(K.shutil, 'which', lambda name: None):
-            with self.assertRaisesRegex(RuntimeError, 'could not be installed: .*No matching distribution'):
-                K.load_kaggle(log=lambda m: None, target=Path(tmp), run=no_pip_then_refused)
+        _, folder = self.host('kaggle')
+        with mock.patch.object(K.shutil, 'which', lambda name: None):
+            with self.assertRaisesRegex(RuntimeError, 'could not be installed here: .*No matching distribution'):
+                K.load_kaggle(log=lambda m: None, target=folder, run=no_pip_then_refused)
         self.assertEqual([c[1] for c in seen], ['pip', 'ensurepip', 'pip'])
 
 
