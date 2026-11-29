@@ -203,30 +203,40 @@ def download_output(k, ref, folder, pages=50):
             return
 
 
-def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=None, slug=None, poll=20,
-                  timeout=3 * 3600, client=None):
-    """Render every shot on Kaggle; frames land in renders/step-<id>. Returns per-shot results like render_local."""
-    config = config or {}
-    k = client or api(config, log)
-    user = (getattr(k, 'config_values', None) or {}).get('username') or config.get('KAGGLE_USERNAME')
-    if not user:
-        raise RuntimeError('Kaggle sign-in gave no username. Add KAGGLE_USERNAME to the app secrets.')
-    slug = slug or job_slug()
-    ref = f'{user}/{slug}'
-    renders = Path(renders)
-    folder = renders / 'kaggle-job'
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / 'render_job.py').write_text(notebook_source(plan, quality), encoding='utf-8')
-    (folder / 'kernel-metadata.json').write_text(json.dumps({
-        'id': ref, 'title': slug, 'code_file': 'render_job.py', 'language': 'python', 'kernel_type': 'script',
-        'is_private': True, 'enable_gpu': True, 'enable_tpu': False, 'enable_internet': True, 'machine_shape': MACHINE,
-        'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [], 'model_sources': []}), encoding='utf-8')
-    pushed = k.kernels_push(str(folder))
-    error = pushed.get('error') if isinstance(pushed, dict) else getattr(pushed, 'error', None)
-    if error:
-        raise RuntimeError(f'Kaggle did not accept the render job: {error}')
-    log(f'Kaggle job {slug} started ({len(plan["steps"])} shots, {quality})')
-    started, last_log, misses, status, reply = time.monotonic(), 0.0, 0, '', None
+MACHINES = ('NvidiaTeslaT4', 'NvidiaL4X1', 'NvidiaL4')     # tried in turn when Kaggle cannot start a GPU
+GPU_NAMES = {'NvidiaTeslaT4': 'T4 x2', 'NvidiaL4X1': 'L4', 'NvidiaL4': 'L4 (multi-GPU)'}
+WAITING = ('queued', 'new_script', '')                       # Kaggle has not given the job a GPU yet
+
+
+def gpu_name(machine):
+    return GPU_NAMES.get(machine, machine)
+
+
+def clear_stale(k, log):
+    """Studio runs one job at a time, so a jove-3d notebook still waiting in Kaggle's queue belongs to a job that was
+    stopped (for example by an app restart). Delete it, so it neither holds the GPU slot nor starts later for nobody."""
+    try:
+        listed = k.kernels_list(search='jove-3d', mine=True, page_size=50) or []
+    except Exception as problem:                            # cleanup only
+        log(f'Could not check for earlier Kaggle renders ({problem})')
+        return
+    for kernel in listed:
+        ref = str(getattr(kernel, 'ref', '') or '')
+        if not ref.split('/')[-1].startswith('jove-3d-'):
+            continue
+        try:
+            waiting = status_of(k.kernels_status(ref)) in ('queued', 'new_script')
+            if waiting:
+                k.kernels_delete(ref, no_confirm=True)
+                log(f'Removed an earlier render still waiting in Kaggle\'s queue ({ref.split("/")[-1]})')
+        except Exception as problem:
+            log(f'Could not remove the earlier Kaggle render {ref} ({problem})')
+
+
+def wait_for(k, ref, slug, machine, started, timeout, poll, patience, log):
+    """Follow one Kaggle run. Returns (status, reply) once it ends, or ('stalled', None) when it waited in the GPU queue
+    longer than `patience` seconds (Kaggle staff advise cancelling and retrying then)."""
+    pushed, last_log, misses, status, reply = time.monotonic(), -1e9, 0, '', None
     while True:
         time.sleep(poll)
         try:
@@ -238,13 +248,71 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
             continue
         misses, previous, status = 0, status, status_of(reply)
         if any(x in status for x in ('complete', 'error', 'cancel')):
+            return status, reply
+        now = time.monotonic()
+        if now - started > timeout:
+            raise TimeoutError(f'The Kaggle render {slug} did not finish in {int(timeout // 60)} minutes.')
+        waiting = status in WAITING
+        if waiting and now - pushed >= patience and now - started + 600 < timeout:
+            return 'stalled', None
+        if status != previous or now - last_log >= 60:
+            last_log = now
+            minutes = int((now - pushed) // 60)
+            log(f'Waiting for a free Kaggle GPU ({gpu_name(machine)}): {minutes} min' if waiting else
+                f'Kaggle is rendering on {gpu_name(machine)}: {minutes} min')
+
+
+def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=None, slug=None, poll=20,
+                  timeout=3 * 3600, client=None, machines=MACHINES, patience=None):
+    """Render every shot on Kaggle; frames land in renders/step-<id>. Returns per-shot results like render_local.
+
+    Kaggle's free GPUs sometimes sit in a queue for hours. A run that has not started after `patience` seconds
+    (KAGGLE_QUEUE_MINUTES, default 15) is cancelled and pushed again on the next GPU type; types the account may not use
+    are skipped."""
+    config = config or {}
+    k = client or api(config, log)
+    user = (getattr(k, 'config_values', None) or {}).get('username') or config.get('KAGGLE_USERNAME')
+    if not user:
+        raise RuntimeError('Kaggle sign-in gave no username. Add KAGGLE_USERNAME to the app secrets.')
+    patience = 60 * float(patience if patience is not None else config.get('KAGGLE_QUEUE_MINUTES') or 15)
+    base = slug or job_slug()
+    renders = Path(renders)
+    folder = renders / 'kaggle-job'
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'render_job.py').write_text(notebook_source(plan, quality), encoding='utf-8')
+    clear_stale(k, log)
+    choices, refused, attempt, started = list(machines), [], 0, time.monotonic()
+    while True:
+        if not choices:
+            raise RuntimeError('Kaggle accepted none of the GPU types: ' + '; '.join(refused))
+        machine = choices[attempt % len(choices)]
+        attempt += 1
+        slug = base if attempt == 1 else f'{base}-{attempt}'
+        ref = f'{user}/{slug}'
+        (folder / 'kernel-metadata.json').write_text(json.dumps({
+            'id': ref, 'title': slug, 'code_file': 'render_job.py', 'language': 'python', 'kernel_type': 'script',
+            'is_private': True, 'enable_gpu': True, 'enable_tpu': False, 'enable_internet': True,
+            'machine_shape': machine, 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [],
+            'model_sources': []}), encoding='utf-8')
+        pushed = k.kernels_push(str(folder))
+        error = pushed.get('error') if isinstance(pushed, dict) else getattr(pushed, 'error', None)
+        if error:
+            refused.append(f'{gpu_name(machine)}: {error}')
+            log(f'Kaggle did not accept {gpu_name(machine)} ({error})')
+            choices.remove(machine)
+            attempt -= 1
+            continue
+        log(f'Kaggle job {slug} started on {gpu_name(machine)} ({len(plan["steps"])} shots, {quality})')
+        status, reply = wait_for(k, ref, slug, machine, started, timeout, poll, patience, log)
+        if status != 'stalled':
             break
-        elapsed = time.monotonic() - started
-        if elapsed > timeout:
-            raise TimeoutError(f'The Kaggle render {slug} did not finish in {timeout // 60} minutes.')
-        if status != previous or elapsed - last_log >= 60:
-            last_log = elapsed
-            log(f'Kaggle rendering ({status or "queued"}, {int(elapsed)} s)')
+        following = choices[attempt % len(choices)]
+        log(f'No {gpu_name(machine)} GPU free on Kaggle after {int(patience // 60)} min; '
+            f'cancelling and trying {gpu_name(following)}')
+        try:
+            k.kernels_delete(ref, no_confirm=True)
+        except Exception as problem:
+            log(f'Could not cancel {slug} ({problem})')
     failure = failure_of(reply)
     download_output(k, ref, folder)
     results = json.loads((folder / 'results.json').read_text()) if (folder / 'results.json').exists() else []

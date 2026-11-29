@@ -108,11 +108,38 @@ class FakeKaggle:
         self.deleted.append((ref, no_confirm))
 
 
+class QueueKaggle(FakeKaggle):
+    """Kaggle whose GPU queue stalls for the first run, refuses some GPU types, and still lists an earlier run."""
+
+    def __init__(self, plan, stall_first=True, refuse=(), earlier=()):
+        super().__init__(plan)
+        self.stall_first, self.refuse, self.earlier = stall_first, set(refuse), list(earlier)
+        self.machines, self.refs = [], []
+
+    def kernels_list(self, search=None, mine=False, page_size=20, **kwargs):
+        return [types.SimpleNamespace(ref=ref) for ref in self.earlier]
+
+    def kernels_push(self, folder):
+        meta = json.loads((Path(folder) / 'kernel-metadata.json').read_text(encoding='utf-8'))
+        self.machines.append(meta['machine_shape'])
+        if meta['machine_shape'] in self.refuse:
+            return types.SimpleNamespace(error=f"{meta['machine_shape']} is not available to this account")
+        self.metadata = meta
+        self.refs.append(meta['id'])
+        return types.SimpleNamespace(error=None)
+
+    def kernels_status(self, ref):
+        if ref in self.earlier or (self.stall_first and ref == self.refs[0]):
+            return types.SimpleNamespace(status=Status('QUEUED'), failure_message='')
+        return types.SimpleNamespace(status=Status('COMPLETE'), failure_message='')
+
+
 class KaggleRun(unittest.TestCase):
-    def run_with(self, client):
+    def run_with(self, client, **kwargs):
         with TemporaryDirectory() as tmp:
             renders = Path(tmp) / 'renders'
-            results = K.render_kaggle(client.plan, None, renders, 'final', log=lambda m: None, poll=0, client=client)
+            results = K.render_kaggle(client.plan, None, renders, 'final', log=lambda m: None, poll=0, client=client,
+                                      **kwargs)
             frames = sorted(p.relative_to(renders).as_posix() for p in renders.glob('step-*/f_*'))
             saved = json.loads((renders / 'render-results.json').read_text(encoding='utf-8'))
         return results, frames, saved
@@ -135,6 +162,32 @@ class KaggleRun(unittest.TestCase):
 
     def test_two_jobs_never_share_a_notebook(self):
         self.assertNotEqual(K.job_slug(), K.job_slug())
+
+    def test_a_stalled_gpu_queue_is_cancelled_and_retried_on_the_next_gpu_type(self):
+        client = QueueKaggle(small_plan(), stall_first=True)
+        results, frames, _ = self.run_with(client, patience=0)
+        self.assertEqual(client.machines, ['NvidiaTeslaT4', 'NvidiaL4X1'])
+        first, second = client.refs
+        self.assertTrue(second.endswith('-2') and second.startswith(first))
+        self.assertIn((first, True), client.deleted)                 # the stalled run is cancelled
+        self.assertIn((second, True), client.deleted)                # the finished run is cleaned up
+        self.assertTrue(all(r['code'] == 0 for r in results))
+        self.assertEqual(len(frames), len(client.plan['steps']))
+
+    def test_gpu_types_the_account_cannot_use_are_skipped(self):
+        client = QueueKaggle(small_plan(), stall_first=False, refuse={'NvidiaTeslaT4'})
+        results, _, _ = self.run_with(client)
+        self.assertEqual(client.machines, ['NvidiaTeslaT4', 'NvidiaL4X1'])
+        self.assertTrue(all(r['code'] == 0 for r in results))
+        with self.assertRaisesRegex(RuntimeError, 'accepted none of the GPU types: T4 x2: .*not available'):
+            self.run_with(QueueKaggle(small_plan(), refuse=set(K.MACHINES)))
+
+    def test_an_earlier_run_left_in_the_queue_is_removed_first(self):
+        earlier = ['someone/jove-3d-20261129-122404-311f29', 'someone/my-other-notebook']
+        client = QueueKaggle(small_plan(), stall_first=False, earlier=earlier)
+        self.run_with(client)
+        self.assertEqual(client.deleted[0], (earlier[0], True))      # a stopped job's run, still queued
+        self.assertNotIn((earlier[1], True), client.deleted)         # never anything that is not a Studio render
 
     def test_refused_push_and_failed_shots_are_reported(self):
         with self.assertRaisesRegex(RuntimeError, 'GPU quota'):
