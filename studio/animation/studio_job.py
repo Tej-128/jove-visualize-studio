@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import job as J
+from .library import video_key
 
 
 def run_animation(folder, text, config, checkpoint, store, remote):
@@ -39,7 +40,7 @@ def run_animation(folder, text, config, checkpoint, store, remote):
     gateway = ModelGateway(config['OPENAI_API_KEY'], config.get('VISION_MODEL', 'gpt-4.1-mini'), 6,
                            cache_dir=folder / 'planner-cache')
     out = folder / 'animation'
-    backend = config.get('RENDER_BACKEND', 'kaggle')
+    backend = config.get('RENDER_BACKEND', 'helper')
     quality = config.get('RENDER_QUALITY', 'final')
     progress = lambda m: checkpoint('rendering', detail=m)
     if backend == 'kaggle':
@@ -48,6 +49,14 @@ def run_animation(folder, text, config, checkpoint, store, remote):
         def render(plan, plan_path, renders, quality, _log):
             store.upload(plan_path, remote)                 # the scene plan can be reviewed while the shots render
             return kaggle_backend.render_kaggle(plan, plan_path, renders, quality, progress, config)
+    elif backend == 'helper':                               # any GPU computer running animation.helper (Colab, a VM)
+        from . import helper
+        queued = helper.renderer(store, config['OUTPUT_FOLDER_ID'], f"{folder.name}-{int(time.time())}",
+                                 folder / 'helper-job', progress)
+
+        def render(plan, plan_path, renders, quality, _log):
+            store.upload(plan_path, remote)
+            return queued(plan, plan_path, renders, quality, _log)
     else:
         render = None
     library = None
@@ -61,7 +70,7 @@ def run_animation(folder, text, config, checkpoint, store, remote):
     try:
         report = J.build([(s.number, s.text) for s in steps], out, title, narration_files=wavs, gateway=gateway,
                          quality=quality, backend=backend, log=progress, renderer=render, library=library,
-                         preset=config.get('VIDEO_PRESET') or 'faster')
+                         preset=config.get('VIDEO_PRESET') or 'faster', library_key=video_key(text))
     except (RuntimeError, TimeoutError) as error:           # render-stage messages are ours: they say what to fix
         checkpoint('rendering', detail=f'Stopped: {str(error)[:400]}')
         raise

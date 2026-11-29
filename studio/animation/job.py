@@ -39,7 +39,7 @@ def technical_checks(plan, results, summary):
 
 def build(steps, out, title, narration_files=None, narration_file=None, plan_raw=None, gateway=None, references=None,
           quality='final', backend='local', log=print, render_results=None, renderer=None, library=None,
-          preset=None):
+          preset=None, library_key=None):
     """steps: [(number, text)]. Returns the job report (also written to out/report.json).
 
     With a scene `library`, shots it already holds are placed from it (no GPU), only the rest are rendered, and newly
@@ -80,7 +80,7 @@ def build(steps, out, title, narration_files=None, narration_file=None, plan_raw
     placed = {}
     if library is not None and render_results is None:
         t = time.monotonic()
-        placed = L.fill(library, plan, renders, quality, log)
+        placed = L.fill(library, plan, renders, quality, log, key=library_key)
         stage('library', t)
     missing = [s for s in plan['steps'] if s['id'] not in placed]
 
@@ -95,7 +95,7 @@ def build(steps, out, title, narration_files=None, narration_file=None, plan_raw
         else:
             raise ValueError(f'Unknown render backend {backend!r}')
         if library is not None:
-            L.add(library, todo, renders, quality, render_results, log)
+            L.add(library, todo, renders, quality, render_results, log, key=library_key)
     results = list(render_results or []) + [
         dict(id=i, code=0, frames=next(s['frames'] for s in plan['steps'] if s['id'] == i), seconds=0,
              source='library', clip=info['clip'], match=info['match']) for i, info in placed.items()]
