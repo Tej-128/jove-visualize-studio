@@ -150,9 +150,11 @@ class Validation(unittest.TestCase):
         again, _ = P.validate(plan)                                  # stable when validated twice
         self.assertEqual([s['params'] for s in again['steps']], [s['params'] for s in plan['steps']])
 
-    def test_the_planner_is_told_to_use_visible_colours(self):
+    def test_the_planner_is_told_to_use_visible_colours_in_a_fixed_order(self):
         self.assertIn('clearly visible colour', planner.INSTRUCTIONS)
         self.assertIn('same reagent', planner.INSTRUCTIONS)
+        order = ', '.join(P.VISIBLE)                                 # the same order as the safety net uses
+        self.assertIn(order, ' '.join(planner.INSTRUCTIONS.split()))
 
 
 class Timing(unittest.TestCase):
