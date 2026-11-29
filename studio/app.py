@@ -166,9 +166,12 @@ with tabs[1]:
             if state['status'] in {'failed','needs_review'}:
                 st.download_button('Download private diagnostics',manager().diagnostics(ident,email),
                     file_name='project-diagnostics.zip',key='download-diagnostics',mime='application/zip')
-                if st.button('Rebuild edit from saved script and narration',key='rebuild-'+ident):
+                is_3d=state.get('output_style')=='animation_3d'
+                again='Run the 3D animation again from the saved script and narration' if is_3d else 'Rebuild edit from saved script and narration'
+                if st.button(again,key='rebuild-'+ident):
                     try:
                         cfg=settings();cfg['voice']=dict(profiles[profile])
+                        if is_3d:cfg['OUTPUT_STYLE']='animation_3d'   # a 3D project reruns as 3D, reusing its narration
                         manager().resume(ident,email,cfg);st.rerun()
                     except (ValueError,PermissionError) as exc:st.error(str(exc))
             if state.get('issues') and state['status'] in {'needs_review','failed'}:
