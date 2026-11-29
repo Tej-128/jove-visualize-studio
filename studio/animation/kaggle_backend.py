@@ -110,37 +110,52 @@ def installed(*names):
     return ', '.join(found)
 
 
-def load_kaggle(log=print, target=None, run=subprocess.run):
-    """The KaggleApi class. A host that has not installed the updated requirements gets the package once, into a
-    temporary folder; any other import problem is reported with the versions the server has."""
-    try:
-        from kaggle.api.kaggle_api_extended import KaggleApi
-        return KaggleApi
-    except ImportError as error:
-        problem = error
-    if getattr(problem, 'name', None) != 'kaggle':
-        raise RuntimeError(f'Kaggle tool failed to load: {problem} '
-                           f'({installed("kaggle", "kagglesdk", "protobuf", "requests")})') from problem
-    target = Path(target or Path(tempfile.gettempdir()) / 'studio-kaggle')
-    log('Installing the Kaggle tool on this server (first 3D job on a fresh host)')
+# Modules the Kaggle client imports, with the package that provides each. kaggle 2.2.5 imports six without declaring
+# it, so a server can have the client installed and still lack six. Only these are ever installed automatically.
+HELPERS = {'kaggle': 'kaggle>=2.2,<3', 'six': 'six', 'kagglesdk': 'kagglesdk', 'bleach': 'bleach',
+           'slugify': 'python-slugify', 'dotenv': 'python-dotenv', 'dateutil': 'python-dateutil', 'tqdm': 'tqdm',
+           'jupytext': 'jupytext', 'packaging': 'packaging', 'certifi': 'certifi', 'urllib3': 'urllib3',
+           'requests': 'requests', 'google': 'protobuf', 'webencodings': 'webencodings',
+           'text_unidecode': 'text-unidecode', 'yaml': 'pyyaml'}
+
+
+def installer(run):
+    """The command that installs packages for this Python: uv when the host has it, otherwise pip (set up if needed)."""
     uv = shutil.which('uv')
     if uv:
-        command = [uv, 'pip', 'install', '--python', sys.executable]
-    else:
-        if run([sys.executable, '-m', 'pip', '--version'], capture_output=True, text=True, timeout=60).returncode != 0:
-            run([sys.executable, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
-        command = [sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--upgrade']
-    done = run(command + ['--target', str(target), 'kaggle>=2.2,<3'], capture_output=True, text=True, timeout=600)
-    if done.returncode != 0:
-        tail = ' '.join((done.stderr or done.stdout or '').split())[-300:]
-        raise RuntimeError(f'Kaggle tool is not installed on this server and could not be installed: {tail}') from problem
-    sys.path.insert(0, str(target))
-    importlib.invalidate_caches()
-    try:
-        from kaggle.api.kaggle_api_extended import KaggleApi
-    except ImportError as error:
-        raise RuntimeError(f'Kaggle tool failed to load after installing it: {error}') from error
-    return KaggleApi
+        return [uv, 'pip', 'install', '--python', sys.executable]
+    if run([sys.executable, '-m', 'pip', '--version'], capture_output=True, text=True, timeout=60).returncode != 0:
+        run([sys.executable, '-m', 'ensurepip', '--upgrade'], capture_output=True, text=True, timeout=300)
+    return [sys.executable, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--upgrade']
+
+
+def load_kaggle(log=print, target=None, run=subprocess.run):
+    """The KaggleApi class. Whatever the server lacks (the client itself, or a helper it imports such as six) is
+    installed once into a temporary folder; any other import problem is reported with the versions the server has."""
+    target = Path(target or Path(tempfile.gettempdir()) / 'studio-kaggle')
+    added = []
+    while True:
+        try:
+            from kaggle.api.kaggle_api_extended import KaggleApi
+            return KaggleApi
+        except ImportError as error:
+            problem = error
+        missing = (getattr(problem, 'name', None) or '').split('.')[0]
+        package = HELPERS.get(missing) if isinstance(problem, ModuleNotFoundError) else None
+        if not package or missing in added:
+            raise RuntimeError(f'Kaggle tool failed to load: {problem} '
+                               f'({installed("kaggle", "kagglesdk", "protobuf", "requests")})') from problem
+        log(f'Installing {package} for the Kaggle tool on this server (first 3D job on a fresh host)')
+        done = run(installer(run) + ['--target', str(target), package], capture_output=True, text=True, timeout=600)
+        if done.returncode != 0:
+            tail = ' '.join((done.stderr or done.stdout or '').split())[-300:]
+            raise RuntimeError(f'The Kaggle tool needs {package}, which could not be installed here: {tail}') from problem
+        if str(target) not in sys.path:
+            sys.path.insert(0, str(target))
+        importlib.invalidate_caches()
+        for name in [n for n in sys.modules if n.split('.')[0] == 'kaggle']:     # retry the import from scratch
+            del sys.modules[name]
+        added.append(missing)
 
 
 def api(config=None, log=print):
