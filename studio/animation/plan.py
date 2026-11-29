@@ -124,7 +124,9 @@ CATALOGUE = {
         family='plate_assay', design_frames=0, look='lab', motion_blur=False,
         summary='Prepare or dilute a solution: a pipette takes stock from a small tube, dispenses it into a conical tube '
                 'of buffer and mixes by pipetting up and down; the buffer takes the stock colour.',
-        params=dict(stock_color=P('choice', 'blue', choices=REAGENTS, help='colour of the stock (any distinct colour)'),
+        params=dict(stock_color=P('choice', 'blue', choices=REAGENTS,
+                                  help='colour of the stock; the mixed solution takes it, so pick a visible colour, '
+                                       'not clear or white'),
                     buffer_color=P('choice', 'clear', choices=REAGENTS, help='colour of the buffer')),
         overlays=('value_label',)),
     'fill_plate': dict(
@@ -132,7 +134,9 @@ CATALOGUE = {
         summary='Add a reagent to the wells of a 96-well plate: an 8-channel pipette takes it from a reservoir and '
                 'dispenses column by column while the wells fill.',
         params=dict(volume_ul=P('int', 100, 1, 400, help='volume per well in microlitres'),
-                    color=P('choice', 'blue', choices=REAGENTS, help='reagent colour; use a new colour per reagent'),
+                    color=P('choice', 'blue', choices=REAGENTS,
+                            help='reagent colour, visible in a white plate (not clear or white); a new colour per '
+                                 'reagent, the same colour as the solution it was prepared from'),
                     columns=P('int', 12, 1, 12, help='columns filled')),
         overlays=('value_label',)),
     'seal_plate': dict(
@@ -232,6 +236,32 @@ def continuity(steps):
             now.update(plate_cols=0, sealed=False)
 
 
+VISIBLE = ('purple', 'blue', 'green', 'pink', 'orange', 'yellow', 'amber', 'red')   # stand out in a white plate
+FAINT = ('clear', 'white')                                                          # vanish in wells and tubes
+
+
+def visible_colours(shots):
+    """Liquids the viewer follows must be seen. A clear or white stock, or a clear or white reagent going into the
+    plate, gets a colour no other reagent uses; a plate filled after a solution was prepared gets that solution's
+    colour, so the two shots match. Deliberate visible choices are kept. Returns the ids of the shots changed."""
+    used = {s['params'][k] for s in shots for k in ('stock_color', 'color') if s['params'].get(k) not in (None, *FAINT)}
+    spare = [c for c in VISIBLE if c not in used]
+    changed, solution = [], None
+    for s in shots:
+        t, p = s['template'], s['params']
+        if t == 'prepare_solution':
+            if p['stock_color'] in FAINT:
+                p['stock_color'] = spare.pop(0) if spare else VISIBLE[0]
+                changed.append(s['id'])
+            solution = p['stock_color']
+        elif t == 'fill_plate':
+            if p['color'] in FAINT:
+                p['color'] = solution or (spare.pop(0) if spare else VISIBLE[0])
+                changed.append(s['id'])
+            solution = None
+    return changed
+
+
 MAX_SHOTS = 2          # a step with two distinct actions ("cover the wells, then keep the plate cold") gets two shots
 
 
@@ -299,6 +329,7 @@ def validate(plan):
                 'template': name, 'params': params, 'look': look,
                 'motion_blur': bool(spec['motion_blur']), 'overlays': overlays,
             })
+    visible_colours(out['steps'])
     continuity(out['steps'])
     return out, issues
 
