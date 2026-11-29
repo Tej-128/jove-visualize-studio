@@ -39,7 +39,8 @@ class Catalogue(unittest.TestCase):
         design = eval(re.search(r'DESIGN = (dict\(.*?\))\n', src, re.S).group(1))
         for name, frames in design.items():
             self.assertEqual(P.CATALOGUE[name]['design_frames'], frames, name)
-        engine = ''.join((ENGINE / name).read_text(encoding='utf-8') for name in ('fly_assay.py', 'plate_assay.py', 'general.py'))
+        engine = ''.join((ENGINE / name).read_text(encoding='utf-8')
+                         for name in ('fly_assay.py', 'plate_assay.py', 'worm_assay.py', 'general.py'))
         for name in P.CATALOGUE:
             self.assertIn(f'{name}=', engine, f'{name} has no engine template')
 
@@ -110,6 +111,27 @@ class Validation(unittest.TestCase):
         self.assertTrue(incubate['state']['sealed'])
         self.assertEqual(discard['state']['plate_cols'], 12)
         self.assertEqual((block['state']['plate_cols'], block['state']['sealed']), (0, False))
+
+    def test_worm_plates_carry_marks_square_and_worms_between_shots(self):
+        plan, issues = P.validate({'steps': [
+            {'text': 'Wash the worms off the plate.', 'template': 'wash_off_plate'},
+            {'text': 'Put the worms on the plate.', 'template': 'spot_plate', 'params': {'points': ['S'], 'content': 'worms'}},
+            {'text': 'Seal and flip.', 'template': 'seal_and_flip'},
+            {'text': 'Mark the assay plate.', 'template': 'mark_plate'},
+            {'text': 'Add azide at IA and T.', 'template': 'spot_plate', 'params': {'points': ['IA', 'T'], 'content': 'liquid'}},
+            {'text': 'Collect worms from the conditioning plate.', 'template': 'wash_off_plate'},
+            {'text': 'Worms to S.', 'template': 'spot_plate', 'params': {'points': ['S'], 'content': 'worms'}},
+            {'text': 'Square at IA.', 'template': 'place_square'},
+            {'text': 'Count the worms.', 'template': 'count_worms'}]})
+        st = [s['state'] for s in plan['steps']]
+        self.assertEqual([s['template'] for s in plan['steps']][3], 'mark_plate')
+        self.assertEqual(st[2]['worms_at'], 'S')                          # worms put down at S stay there
+        self.assertEqual((st[4]['dish_marked'], st[4]['worms_at']), (True, 'none'))   # a fresh, marked assay plate
+        self.assertEqual((st[6]['dish_marked'], st[6]['worms_at']), (True, 'none'))   # still clean when worms arrive
+        self.assertEqual((st[7]['worms_at'], st[7]['dish_marked']), ('S', True))
+        self.assertTrue(st[8]['dish_square'])
+        self.assertEqual({P.CATALOGUE[s['template']]['family'] for s in plan['steps']}, {'worm_assay'})
+        self.assertEqual(plan['steps'][4]['overlays'], [{'kind': 'value_label'}, {'kind': 'point_labels'}])
 
     def test_two_action_steps_get_two_shots_sharing_the_narration(self):
         plan, _ = P.validate({'steps': [

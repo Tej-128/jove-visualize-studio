@@ -25,6 +25,8 @@ import time
 import zipfile
 from pathlib import Path
 
+from .race import Cancelled
+
 ENGINE_DIR = Path(__file__).resolve().parent / 'blender'
 QUALITY = {'draft': ('eevee', 8, '640x360'), 'preview': ('eevee', 16, '1280x720'), 'final': ('cycles', 8, '1280x720'),
            'final_hd': ('cycles', 16, '1920x1080')}
@@ -233,12 +235,24 @@ def clear_stale(k, log):
             log(f'Could not remove the earlier Kaggle render {ref} ({problem})')
 
 
-def wait_for(k, ref, slug, machine, started, timeout, poll, patience, log):
+def call_off(k, ref, slug, log):
+    try:
+        k.kernels_delete(ref, no_confirm=True)
+    except Exception as problem:                            # best effort: the run ends by itself at its time limit
+        log(f'Could not cancel the Kaggle job {slug} ({problem})')
+    raise Cancelled(f'Kaggle job {slug} called off: another GPU source finished first')
+
+
+def wait_for(k, ref, slug, machine, started, timeout, poll, patience, log, stop=None):
     """Follow one Kaggle run. Returns (status, reply) once it ends, or ('stalled', None) when it waited in the GPU queue
-    longer than `patience` seconds (Kaggle staff advise cancelling and retrying then)."""
+    longer than `patience` seconds (Kaggle staff advise cancelling and retrying then). If `stop` is set (another GPU
+    source finished first), the run is cancelled and Cancelled raised."""
     pushed, last_log, misses, status, reply = time.monotonic(), -1e9, 0, '', None
     while True:
-        time.sleep(poll)
+        if stop is None:
+            time.sleep(poll)
+        elif stop.wait(poll):
+            call_off(k, ref, slug, log)
         try:
             reply = k.kernels_status(ref)
         except Exception as problem:                        # a dropped connection should not end a long render
@@ -263,7 +277,7 @@ def wait_for(k, ref, slug, machine, started, timeout, poll, patience, log):
 
 
 def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=None, slug=None, poll=20,
-                  timeout=3 * 3600, client=None, machines=MACHINES, patience=None):
+                  timeout=3 * 3600, client=None, machines=MACHINES, patience=None, stop=None):
     """Render every shot on Kaggle; frames land in renders/step-<id>. Returns per-shot results like render_local.
 
     Kaggle's free GPUs sometimes sit in a queue for hours. A run that has not started after `patience` seconds
@@ -283,6 +297,8 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
     clear_stale(k, log)
     choices, refused, attempt, started = list(machines), [], 0, time.monotonic()
     while True:
+        if stop is not None and stop.is_set():
+            raise Cancelled('another GPU source finished first')
         if not choices:
             raise RuntimeError('Kaggle accepted none of the GPU types: ' + '; '.join(refused))
         machine = choices[attempt % len(choices)]
@@ -303,7 +319,7 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
             attempt -= 1
             continue
         log(f'Kaggle job {slug} started on {gpu_name(machine)} ({len(plan["steps"])} shots, {quality})')
-        status, reply = wait_for(k, ref, slug, machine, started, timeout, poll, patience, log)
+        status, reply = wait_for(k, ref, slug, machine, started, timeout, poll, patience, log, stop)
         if status != 'stalled':
             break
         following = choices[attempt % len(choices)]

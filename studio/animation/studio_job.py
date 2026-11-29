@@ -40,23 +40,40 @@ def run_animation(folder, text, config, checkpoint, store, remote):
     gateway = ModelGateway(config['OPENAI_API_KEY'], config.get('VISION_MODEL', 'gpt-4.1-mini'), 6,
                            cache_dir=folder / 'planner-cache')
     out = folder / 'animation'
-    backend = config.get('RENDER_BACKEND', 'helper')
+    # race (the default when Kaggle is set up): Kaggle and the render helpers (Colab, this laptop, later a JoVE VM) all
+    # start on the video and the first to finish is used. kaggle or helper: only that one.
+    kaggle_ready = bool(config.get('KAGGLE_API_TOKEN') or config.get('KAGGLE_KEY'))
+    backend = config.get('RENDER_BACKEND') or ('race' if kaggle_ready else 'helper')
     quality = config.get('RENDER_QUALITY', 'final')
     progress = lambda m: checkpoint('rendering', detail=m)
-    if backend == 'kaggle':
-        from . import kaggle_backend
+    if backend in ('kaggle', 'helper', 'race'):
+        from . import helper, kaggle_backend
+        from .race import race
+        job_name = f"{folder.name}-{int(time.time())}"
+
+        def on_kaggle(plan, plan_path, renders, quality, log, stop=None):
+            return kaggle_backend.render_kaggle(plan, plan_path, renders, quality, log, config, stop=stop)
+
+        def on_helpers(plan, plan_path, renders, quality, log, stop=None, drive=None):
+            queued = helper.renderer(drive or store, config['OUTPUT_FOLDER_ID'], job_name, folder / 'helper-job', log)
+            return queued(plan, plan_path, renders, quality, log, stop=stop)
+
+        def on_helpers_own_drive(plan, plan_path, renders, quality, log, stop=None):
+            try:                                            # its own Drive connection: it runs beside the progress updates
+                from pipeline.storage import DriveStore
+                drive = DriveStore(config['google_service_account'])
+            except Exception:
+                drive = None
+            return on_helpers(plan, plan_path, renders, quality, log, stop, drive)
 
         def render(plan, plan_path, renders, quality, _log):
             store.upload(plan_path, remote)                 # the scene plan can be reviewed while the shots render
-            return kaggle_backend.render_kaggle(plan, plan_path, renders, quality, progress, config)
-    elif backend == 'helper':                               # any GPU computer running animation.helper (Colab, a VM)
-        from . import helper
-        queued = helper.renderer(store, config['OUTPUT_FOLDER_ID'], f"{folder.name}-{int(time.time())}",
-                                 folder / 'helper-job', progress)
-
-        def render(plan, plan_path, renders, quality, _log):
-            store.upload(plan_path, remote)
-            return queued(plan, plan_path, renders, quality, _log)
+            if backend == 'kaggle':
+                return on_kaggle(plan, plan_path, renders, quality, progress)
+            if backend == 'helper':
+                return on_helpers(plan, plan_path, renders, quality, progress)
+            return race([('Kaggle', on_kaggle), ('Helpers', on_helpers_own_drive)], plan, plan_path, renders, quality,
+                        progress)
     else:
         render = None
     library = None

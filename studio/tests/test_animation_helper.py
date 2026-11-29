@@ -113,6 +113,19 @@ class Queue(unittest.TestCase):
             (job / 'claim-01.json').write_text(json.dumps({'heartbeat': time.time() - H.STALE - 5}), encoding='utf-8')
             self.assertEqual(H.free_shots(Path(tmp) / H.QUEUE), [(job, '01', 10)])  # silent too long: free again
 
+    def test_a_gpu_helper_takes_over_a_shot_a_cpu_helper_is_slow_on(self):
+        with TemporaryDirectory() as tmp:
+            job = Path(tmp) / H.QUEUE / 'job-y'
+            job.mkdir(parents=True)
+            (job / 'request.json').write_text(json.dumps({'shots': [['01', 300], ['02', 100]]}), encoding='utf-8')
+            (job / 'code.zip').write_bytes(b'zip')
+            (job / 'claim-01.json').write_text(json.dumps({'heartbeat': time.time(), 'gpus': []}), encoding='utf-8')
+            queue = Path(tmp) / H.QUEUE
+            self.assertEqual(H.free_shots(queue), [(job, '02', 100)])                       # CPU helpers wait
+            self.assertEqual(H.free_shots(queue, gpu=True), [(job, '02', 100), (job, '01', 300)])   # free ones first
+            (job / 'claim-01.json').write_text(json.dumps({'heartbeat': time.time(), 'gpus': ['T4']}), encoding='utf-8')
+            self.assertEqual(H.free_shots(queue, gpu=True), [(job, '02', 100)])             # never take a GPU's shot
+
     def test_waiting_says_what_to_do_when_no_helper_is_running(self):
         plan = small_plan()
         with TemporaryDirectory() as tmp:

@@ -27,12 +27,15 @@ import time
 import zipfile
 from pathlib import Path
 
+from .race import Cancelled
+
 QUEUE = 'render-queue'
 ENGINE_DIR = Path(__file__).resolve().parent / 'blender'
 QUALITY = {'test': ('cycles', 1, '320x180'), 'draft': ('eevee', 8, '640x360'), 'preview': ('eevee', 16, '1280x720'),
            'final': ('cycles', 8, '1280x720'), 'final_hd': ('cycles', 16, '1920x1080')}
 STALE = 180                           # seconds without a heartbeat before another helper may take a shot over
 SETTLE = 8                            # seconds to wait after claiming, then check nobody else claimed the same shot
+CANCELLED = 'cancelled.json'          # Studio withdrew the job (another GPU source finished it first)
 
 
 def code_zip(plan):
@@ -70,13 +73,24 @@ def submit(store, outputs_id, name, plan, quality, work_dir):
     return folder_id
 
 
-def wait(store, folder_id, plan, renders, log=print, poll=20, timeout=8 * 3600, nudge=300):
-    """Wait until every shot is back; unpack each into renders/step-<id> as it lands. Returns per-shot results."""
+def cancel(store, folder_id, renders):
+    """Tell the helpers to leave this job: another GPU source finished it first."""
+    marker = Path(renders) / CANCELLED
+    marker.write_text(json.dumps(dict(cancelled=time.time())), encoding='utf-8')
+    store.upload(marker, folder_id)
+
+
+def wait(store, folder_id, plan, renders, log=print, poll=20, timeout=8 * 3600, nudge=300, stop=None):
+    """Wait until every shot is back; unpack each into renders/step-<id> as it lands. Returns per-shot results.
+    If `stop` is set (another GPU source finished first), the job is withdrawn from the helpers and Cancelled raised."""
     renders = Path(renders)
     renders.mkdir(parents=True, exist_ok=True)
     ids = [s['id'] for s in plan['steps']]
     started, results, last = time.monotonic(), {}, ''
     while True:
+        if stop is not None and stop.is_set():
+            cancel(store, folder_id, renders)
+            raise Cancelled('another GPU source finished this video first')
         files = {f['name']: f for f in store.children(folder_id)}
         for sid in ids:
             if sid in results or f'result-{sid}.json' not in files or f'step-{sid}.zip' not in files:
@@ -107,7 +121,10 @@ def wait(store, folder_id, plan, renders, log=print, poll=20, timeout=8 * 3600, 
         if note != last:
             log(note)
             last = note
-        time.sleep(poll)
+        if stop is None:
+            time.sleep(poll)
+        else:
+            stop.wait(poll)
     out = [results[s] for s in ids]
     (renders / 'render-results.json').write_text(json.dumps(out, indent=2), encoding='utf-8')
     return out
@@ -115,10 +132,10 @@ def wait(store, folder_id, plan, renders, log=print, poll=20, timeout=8 * 3600, 
 
 def renderer(store, outputs_id, name, work_dir, log=print, **kw):
     """A job.build renderer that renders through the helper queue."""
-    def render(plan, plan_path, renders, quality, _log):
+    def render(plan, plan_path, renders, quality, _log, stop=None):
         folder_id = submit(store, outputs_id, name, plan, quality, work_dir)
         log(f'Render job sent to the render helpers ({len(plan["steps"])} shots, {quality})')
-        return wait(store, folder_id, plan, renders, log, **kw)
+        return wait(store, folder_id, plan, renders, log, stop=stop, **kw)
     return render
 
 
@@ -149,22 +166,25 @@ def _write_json(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def free_shots(queue_dir):
-    """(job folder, shot id, frames) nobody is rendering, oldest job first and longest shot first within it."""
-    out = []
+def free_shots(queue_dir, gpu=False):
+    """(job folder, shot id, frames) nobody is rendering, oldest job first and longest shot first within it. A helper
+    with a GPU also gets, after those, shots that a CPU-only helper is still on: it will finish them far sooner."""
+    out, slow = [], []
     for request in sorted(Path(queue_dir).glob('*/request.json'), key=lambda p: p.stat().st_mtime):
         job = request.parent
         req = _read(request)
-        if not req or not (job / 'code.zip').exists():
+        if not req or not (job / 'code.zip').exists() or (job / CANCELLED).exists():
             continue
         for sid, frames in req.get('shots', []):
             if (job / f'result-{sid}.json').exists():
                 continue
             claim = _read(job / f'claim-{sid}.json')
             if claim and time.time() - claim.get('heartbeat', 0) < STALE:
+                if gpu and not claim.get('gpus'):
+                    slow.append((job, sid, frames))
                 continue
             out.append((job, sid, frames))
-    return out
+    return out + slow
 
 
 def claim_shot(job, sid, me):
@@ -187,6 +207,9 @@ def render_shot(job, sid, frames, blender, me, gpu, log=print, run=subprocess.ru
 
     def beat():
         while not stop.wait(60):
+            now = _read(job / f'claim-{sid}.json')
+            if now and now.get('id') != me['id']:           # a helper with a GPU took this shot over
+                return
             _write_json(job / f'claim-{sid}.json', dict(me, heartbeat=time.time(), shot=sid))
     threading.Thread(target=beat, daemon=True).start()
     try:
@@ -204,6 +227,10 @@ def render_shot(job, sid, frames, blender, me, gpu, log=print, run=subprocess.ru
             with open(out / 'render.log', 'w', encoding='utf-8', errors='replace') as f:
                 exit_code = run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
             n = len(list(out.glob('f_*')))
+            done = _read(job / f'result-{sid}.json')
+            if done:                                         # another helper finished this shot first: keep theirs
+                log(f'{job.name} shot {sid}: already rendered by {done.get("helper")}; discarding this copy')
+                return done
             part = job / f'step-{sid}.zip.part'
             with zipfile.ZipFile(part, 'w', zipfile.ZIP_STORED) as z:
                 for p in sorted(out.iterdir()):
@@ -232,7 +259,7 @@ def work(root, blender, name=None, poll=20, once=False, log=print, run=subproces
             try:
                 with lock:                                   # one claim at a time from this helper
                     found = None
-                    for job, sid, frames in free_shots(queue_dir):
+                    for job, sid, frames in free_shots(queue_dir, gpu=bool(cards)):
                         if claim_shot(job, sid, me):
                             found = (job, sid, frames)
                             break
