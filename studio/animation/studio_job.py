@@ -50,11 +50,18 @@ def run_animation(folder, text, config, checkpoint, store, remote):
             return kaggle_backend.render_kaggle(plan, plan_path, renders, quality, progress, config)
     else:
         render = None
-    checkpoint('rendering', detail=f'Rendering 3D shots ({backend}, {quality}).')
+    library = None
+    try:                                                    # shared scene library in the Studio's Shared Drive
+        from .library import DriveLibrary
+        library = DriveLibrary(store, config['OUTPUT_FOLDER_ID'], folder.parent / '3d-library-cache')
+    except Exception as problem:                            # still works without it, only slower
+        checkpoint('rendering', detail=f'Scene library unavailable ({str(problem)[:200]}); rendering every shot.')
+    checkpoint('rendering', detail=f'Preparing the 3D shots ({quality}).')
     title = (text.strip().splitlines() or ['Protocol'])[0][:80]
     try:
         report = J.build([(s.number, s.text) for s in steps], out, title, narration_files=wavs, gateway=gateway,
-                         quality=quality, backend=backend, log=progress, renderer=render)
+                         quality=quality, backend=backend, log=progress, renderer=render, library=library,
+                         preset=config.get('VIDEO_PRESET') or 'faster')
     except (RuntimeError, TimeoutError) as error:           # render-stage messages are ours: they say what to fix
         checkpoint('rendering', detail=f'Stopped: {str(error)[:400]}')
         raise
