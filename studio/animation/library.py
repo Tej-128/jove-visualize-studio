@@ -165,11 +165,17 @@ def place(clip_dir, shot, dest):
 
 # ---------------------------------------------------------------- storage
 
-def pack(shot, frames_dir, quality, dest_folder, jpeg_quality=95):
+def video_key(text):
+    """8 hex characters identifying one script: clips made for it are reused only when that script is made again,
+    so a new script never looks like an old video."""
+    return hashlib.sha1(' '.join(str(text).split()).encode('utf-8')).hexdigest()[:8]
+
+
+def pack(shot, frames_dir, quality, dest_folder, jpeg_quality=95, uid=None):
     """Zip a rendered shot as a clip (frames as JPEG, meta.json, clip.json). Returns the zip path."""
     frames_dir = Path(frames_dir)
     frames = sorted(p for p in frames_dir.iterdir() if re.match(r'f_\d+\.(jpg|png)$', p.name))
-    name = clip_name(shot, quality, len(frames))
+    name = clip_name(shot, quality, len(frames), uid)
     path = Path(dest_folder) / name
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as z:          # JPEG frames do not compress further
@@ -264,15 +270,17 @@ class DriveLibrary:
 
 # ---------------------------------------------------------------- using it in a job
 
-def fill(library, plan, renders, quality, log=print):
+def fill(library, plan, renders, quality, log=print, key=None):
     """Place a library clip for every shot that has one. Returns {shot id: details}; shots not in the result need
-    rendering."""
+    rendering. With `key` (video_key of the script), only clips made for that same script are used, exactly."""
     records = library.records()
-    log(f'Scene library: {len(records)} clips')
+    if key:
+        records = [r for r in records if r['uid'] == key]
+    log(f'Saved scenes for this script: {len(records)}' if key else f'Scene library: {len(records)} clips')
     renders, placed, used = Path(renders), {}, set()
     with tempfile.TemporaryDirectory() as tmp:
         for shot in plan['steps']:
-            record, match = choose(shot, records, quality, used)
+            record, match = choose(shot, records, quality, used, approximate=not key)
             if not record:
                 continue
             clip_dir = library.fetch(record, Path(tmp) / record['uid'])
@@ -284,7 +292,7 @@ def fill(library, plan, renders, quality, log=print):
     return placed
 
 
-def add(library, plan, renders, quality, results, log=print):
+def add(library, plan, renders, quality, results, log=print, key=None):
     """Store every fully rendered shot as a clip, so the next video that needs it is assembled without a GPU."""
     added = []
     done = {r['id'] for r in results if r.get('code') == 0}
@@ -297,7 +305,7 @@ def add(library, plan, renders, quality, results, log=print):
             if n < shot['frames']:
                 continue
             try:
-                library.put(pack(shot, frames_dir, quality, tmp))
+                library.put(pack(shot, frames_dir, quality, tmp, uid=key))
                 added.append(shot['id'])
             except Exception as problem:                     # the video is fine without it; next time renders again
                 log(f"Could not add shot {shot['id']} to the scene library ({problem})")
