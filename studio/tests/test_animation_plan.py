@@ -131,6 +131,29 @@ class Validation(unittest.TestCase):
         with self.assertRaises(ValueError):
             P.validate({'steps': []})
 
+    def test_liquids_the_viewer_follows_are_always_visible(self):
+        # what the AI planner returned on its first real run: a colourless coating solution, wells that looked empty
+        raw = {'steps': [
+            {'step': 1, 'template': 'prepare_solution', 'params': {'stock_color': 'clear', 'buffer_color': 'clear'}},
+            {'step': 2, 'template': 'fill_plate', 'params': {'volume_ul': 100, 'color': 'clear'}},
+            {'step': 3, 'template': 'discard_liquid'},
+            {'step': 4, 'template': 'fill_plate', 'params': {'volume_ul': 360, 'color': 'blue'}},
+            {'step': 5, 'template': 'fill_plate', 'params': {'volume_ul': 50, 'color': 'white'}}]}
+        plan, _ = P.validate(raw)
+        prep, coat, discard, block, extra = plan['steps']
+        self.assertEqual(prep['params']['stock_color'], 'purple')    # a visible colour no other reagent uses
+        self.assertEqual(prep['params']['buffer_color'], 'clear')    # a plain buffer may stay clear
+        self.assertEqual(coat['params']['color'], 'purple')          # the plate gets the solution just prepared
+        self.assertEqual(discard['state']['plate_color'], 'purple')
+        self.assertEqual(block['params']['color'], 'blue')           # deliberate visible choices are kept
+        self.assertEqual(extra['params']['color'], 'green')          # white vanishes in a white plate
+        again, _ = P.validate(plan)                                  # stable when validated twice
+        self.assertEqual([s['params'] for s in again['steps']], [s['params'] for s in plan['steps']])
+
+    def test_the_planner_is_told_to_use_visible_colours(self):
+        self.assertIn('clearly visible colour', planner.INSTRUCTIONS)
+        self.assertIn('same reagent', planner.INSTRUCTIONS)
+
 
 class Timing(unittest.TestCase):
     def test_frames_handles_and_end_hold(self):
