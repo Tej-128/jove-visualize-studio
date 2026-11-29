@@ -21,9 +21,10 @@ import bpy  # noqa: E402
 import fly_assay  # noqa: E402
 import general  # noqa: E402
 import plate_assay  # noqa: E402
+import worm_assay  # noqa: E402
 import world as W  # noqa: E402
 
-TEMPLATES = {**fly_assay.TEMPLATES, **plate_assay.TEMPLATES, **general.TEMPLATES}
+TEMPLATES = {**fly_assay.TEMPLATES, **plate_assay.TEMPLATES, **worm_assay.TEMPLATES, **general.TEMPLATES}
 
 
 def gpu_device(kind_order=('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL')):

@@ -333,9 +333,28 @@ def ov_condition(layer, o, step, f, n, k, meta):
     return layer
 
 
+def ov_point_labels(layer, o, step, f, n, k, meta):
+    """Short labels above marked points on a plate (IA, T, S), following them as the camera moves."""
+    pts = at(meta, 'label_xy', k)
+    names = meta.get('labels') or []
+    if not pts or not names:
+        return layer
+    xy = [screen(p) for p in pts]
+    gap = min((math.dist(a, b) for i, a in enumerate(xy) for b in xy[i + 1:]), default=W)
+    alpha = fade(f, n, int(n * 0.15)) * min(1.0, max(0.0, (gap - 90) / 60))   # fade in as the camera closes in
+    if alpha <= 0.01:
+        return layer
+    for p, (x, y), name in zip(pts, xy, names):
+        if not (0.03 <= p[0] <= 0.97 and 0.08 <= p[1] <= 0.97):   # off screen or under the title
+            continue
+        layer = pill(layer, x, y - 62, name, alpha, 32, accent=name == o.get('at'))
+    return layer
+
+
 OVERLAYS = dict(group_labels=ov_group_labels, measure_label=ov_measure_label, note=ov_note,
                 counter_graph=ov_counter_graph, step_guide=ov_step_guide, distribution_bars=ov_distribution_bars,
-                score_counts=ov_score_counts, value_label=ov_value_label, counter=ov_counter, condition=ov_condition)
+                score_counts=ov_score_counts, value_label=ov_value_label, counter=ov_counter, condition=ov_condition,
+                point_labels=ov_point_labels)
 
 
 def overlay_frame(step, f, n, meta, left):

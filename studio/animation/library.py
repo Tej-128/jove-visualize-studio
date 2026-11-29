@@ -30,7 +30,8 @@ VERSION = 1                       # bump when the engine changes how a template 
 FOLDER = '3d-library'
 QUALITY_RANK = {'draft': 0, 'preview': 1, 'final': 2, 'final_hd': 3}
 OVERLAY_ONLY = {'fill_plate': {'volume_ul'}, 'wash_plate': {'volume_ul'}, 'incubate': {'temperature'}}
-STATE_KEYS = {'fly_assay': ('count', 'taps', 'mark_cm', 'trials'), 'plate_assay': ('plate_cols', 'plate_color', 'sealed')}
+STATE_KEYS = {'fly_assay': ('count', 'taps', 'mark_cm', 'trials'), 'plate_assay': ('plate_cols', 'plate_color', 'sealed'),
+              'worm_assay': ('dish_marked', 'dish_square', 'worms_at')}
 SLOWEST = 1.6                     # a clip plays at most this much slower; past that its last frame is held
 NAME = re.compile(r'^(?P<template>[a-z_]+)~(?P<look>[a-z]+)~(?P<sig>[0-9a-f]{12})~(?P<colors>[a-z+]+)~(?P<quality>[a-z_]+)~'
                   r'(?P<frames>\d+)~(?P<uid>[0-9a-f]{8})\.zip$')

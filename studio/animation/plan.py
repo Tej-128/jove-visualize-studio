@@ -170,6 +170,67 @@ CATALOGUE = {
         params=dict(taps=P('int', 3, 1, 4, help='number of taps')),
         overlays=()),
     # ---- always available
+    # ---- worm assay family (C. elegans on 60 mm agar plates: washing, transfers, conditioning, chemotaxis)
+    'wash_off_plate': dict(
+        family='worm_assay', design_frames=0, look='lab', motion_blur=False,
+        summary='Wash worms off a culture plate: buffer is pipetted onto the agar, swirled over the worms and drawn back up.',
+        params=dict(volume_ml=P('float', 1.5, 0.1, 10.0, help='buffer volume in millilitres')),
+        overlays=('value_label',)),
+    'transfer_to_tube': dict(
+        family='worm_assay', design_frames=0, look='studio', motion_blur=False,
+        summary='Transfer worms in buffer from the plate into a 1.5 mL tube with a pipette.',
+        params=dict(),
+        overlays=('value_label',)),
+    'wash_pellet': dict(
+        family='worm_assay', design_frames=0, look='studio', motion_blur=False,
+        summary='Worms settle to a pellet in a tube; the buffer above is drawn off and replaced, repeated cycles times; '
+                'keep (0.05 to 0.9) is how much buffer stays at the end (low to discard most of it).',
+        params=dict(cycles=P('int', 3, 1, 6, help='washes'), keep=P('float', 0.6, 0.05, 0.9, help='buffer left at the end')),
+        overlays=('counter',)),
+    'spot_plate': dict(
+        family='worm_assay', design_frames=0, look='studio', motion_blur=False,
+        summary='A pipette puts drops on the agar of a plate at named points: S (start, centre), IA or T; content worms '
+                '(worms in buffer) or liquid (a reagent such as sodium azide or odorant, on the parafilm square at IA if '
+                'one was placed).',
+        params=dict(points=P('texts', ['S'], max_items=3, help='points: S, IA, T'),
+                    content=P('choice', 'worms', choices=('worms', 'liquid')),
+                    color=P('choice', 'clear', choices=REAGENTS, help='colour of the liquid')),
+        overlays=('value_label', 'point_labels')),
+    'wick_buffer': dict(
+        family='worm_assay', design_frames=0, look='lab', motion_blur=False,
+        summary='Dry off excess buffer around the worms with the corner of a lint-free wipe (optionally under a microscope).',
+        params=dict(microscope=P('choice', 'no', choices=('yes', 'no'))),
+        overlays=()),
+    'seal_and_flip': dict(
+        family='worm_assay', design_frames=0, look='lab', motion_blur=False,
+        summary='Seal a plate with parafilm wrapped around its rim, then turn it upside down.',
+        params=dict(),
+        overlays=()),
+    'drop_on_lid': dict(
+        family='worm_assay', design_frames=0, look='studio', motion_blur=False,
+        summary='Pipette a drop of odorant onto the inner face of a dish lid, then tilt and turn the lid so it coats it evenly.',
+        params=dict(color=P('choice', 'clear', choices=REAGENTS)),
+        overlays=('value_label',)),
+    'incubate_plates': dict(
+        family='worm_assay', design_frames=0, look='cold', motion_blur=False,
+        summary='A stack of sealed, upside-down plates goes into an incubator; the door closes while time passes.',
+        params=dict(duration=P('text', '90 min'), temperature=P('text', '20-22 °C'), plates=P('int', 3, 1, 5)),
+        overlays=('condition',)),
+    'mark_plate': dict(
+        family='worm_assay', design_frames=0, look='lab', motion_blur=False,
+        summary='Mark an assay plate with a marker: the start ring S at the centre and the IA and T points either side.',
+        params=dict(),
+        overlays=('point_labels',)),
+    'place_square': dict(
+        family='worm_assay', design_frames=0, look='studio', motion_blur=False,
+        summary='Forceps lay a small square of parafilm on the agar at the IA point.',
+        params=dict(),
+        overlays=('point_labels',)),
+    'count_worms': dict(
+        family='worm_assay', design_frames=0, look='lab', motion_blur=False,
+        summary='Count worms under a stereo microscope: the plate on the lit stage, then the view showing worms at IA, T and S.',
+        params=dict(),
+        overlays=('point_labels',)),
     'show': dict(
         family='general', design_frames=0, look='studio', motion_blur=False,
         summary='Fallback: the step\'s main objects on the bench with a slow camera move and a label. Used when no '
@@ -180,7 +241,7 @@ CATALOGUE = {
 }
 
 OVERLAY_KINDS = ('group_labels', 'measure_label', 'note', 'counter_graph', 'step_guide', 'distribution_bars',
-                 'score_counts', 'value_label', 'counter', 'condition')
+                 'score_counts', 'value_label', 'counter', 'condition', 'point_labels')
 
 
 def catalogue_for_prompt():
@@ -206,7 +267,8 @@ def short_title(text, limit=40):
 
 
 FAMILY_STATE = dict(count=20, taps=3, mark_cm=8.0, trials=7,                  # fly assay
-                    plate_cols=0, plate_color='clear', sealed=False)            # plate assay
+                    plate_cols=0, plate_color='clear', sealed=False,            # plate assay
+                    dish_marked=False, dish_square=False, worms_at='spread')    # worm assay
 
 
 def continuity(steps):
@@ -234,6 +296,12 @@ def continuity(steps):
             now['sealed'] = True
         elif t in ('discard_liquid', 'wash_plate', 'blot_plate'):
             now.update(plate_cols=0, sealed=False)
+        elif t == 'mark_plate':
+            now.update(dish_marked=True, worms_at='none', dish_square=False)
+        elif t == 'place_square':
+            now['dish_square'] = True
+        elif t == 'spot_plate' and p.get('content') == 'worms':
+            now['worms_at'] = 'S'
 
 
 VISIBLE = ('purple', 'blue', 'green', 'pink', 'orange', 'yellow', 'amber', 'red')   # stand out in a white plate
