@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from . import assemble as A
+from . import library as L
 from . import narration as N
 from . import plan as P
 from . import planner as PL
@@ -37,8 +38,12 @@ def technical_checks(plan, results, summary):
 
 
 def build(steps, out, title, narration_files=None, narration_file=None, plan_raw=None, gateway=None, references=None,
-          quality='final', backend='local', log=print, render_results=None, renderer=None):
-    """steps: [(number, text)]. Returns the job report (also written to out/report.json)."""
+          quality='final', backend='local', log=print, render_results=None, renderer=None, library=None,
+          preset=None):
+    """steps: [(number, text)]. Returns the job report (also written to out/report.json).
+
+    With a scene `library`, shots it already holds are placed from it (no GPU), only the rest are rendered, and newly
+    rendered shots are added to it."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     t0, timings = time.monotonic(), {}
@@ -71,27 +76,48 @@ def build(steps, out, title, narration_files=None, narration_file=None, plan_raw
     plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding='utf-8')
     stage('plan', t)
 
-    t = time.monotonic()
     renders = out / 'renders'
-    if render_results is None and renderer is not None:
-        render_results = renderer(plan, plan_path, renders, quality, log)
-    if render_results is None:
-        if backend == 'local':
-            render_results = R.render_local(plan, plan_path, renders, quality, log=lambda r: log(f"rendered {r['id']}: {r['frames']} frames in {r['seconds']} s"))
+    placed = {}
+    if library is not None and render_results is None:
+        t = time.monotonic()
+        placed = L.fill(library, plan, renders, quality, log)
+        stage('library', t)
+    missing = [s for s in plan['steps'] if s['id'] not in placed]
+
+    t = time.monotonic()
+    if missing and render_results is None:
+        todo = dict(plan, steps=missing)
+        if renderer is not None:
+            render_results = renderer(todo, plan_path, renders, quality, log)
+        elif backend == 'local':
+            render_results = R.render_local(plan, plan_path, renders, quality, only=[s['id'] for s in missing],
+                                            log=lambda r: log(f"rendered {r['id']}: {r['frames']} frames in {r['seconds']} s"))
         else:
             raise ValueError(f'Unknown render backend {backend!r}')
+        if library is not None:
+            L.add(library, todo, renders, quality, render_results, log)
+    results = list(render_results or []) + [
+        dict(id=i, code=0, frames=next(s['frames'] for s in plan['steps'] if s['id'] == i), seconds=0,
+             source='library', clip=info['clip'], match=info['match']) for i, info in placed.items()]
     stage('render', t)
 
     t = time.monotonic()
     package = out / 'package'
-    summary = A.assemble(plan, renders, package, track, ff, preset='veryfast' if quality == 'draft' else 'medium')
+    summary = A.assemble(plan, renders, package, track, ff, preset=preset or ('veryfast' if quality == 'draft' else 'medium'))
     stage('assembly', t)
 
-    issues += technical_checks(plan, render_results, summary)
+    issues += technical_checks(plan, results, summary)
+    for i, info in placed.items():
+        if info['match'].startswith('approximate'):
+            shot = next(s for s in plan['steps'] if s['id'] == i)
+            issues.append({'step': shot['step'], 'issue': f"shot {i} uses a library scene of the same kind whose details "
+                                                          f"differ ({shot['template']}); check it, or render the exact scene"})
     report = dict(schema='jove-3d-report/1', title=title, publication_approved=False, human_review_required=True,
                   narration_seconds=round(total, 2), video_seconds=summary['seconds'], shots=len(plan['steps']),
                   issues=issues, planner_reasons=reasons, stage_seconds=timings,
                   total_seconds=round(time.monotonic() - t0, 1), quality=quality, backend=backend,
+                  library=dict(used=len(placed), rendered=len(missing),
+                               matches={i: info['match'] for i, info in placed.items()}),
                   outputs={k: v for k, v in summary.items() if k in ('video', 'named_video', 'premiere', 'package')})
     (out / 'report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
     return report
@@ -118,6 +144,8 @@ def main():
     p.add_argument('--plan', type=Path, help='a scene plan to use instead of the AI planner')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--quality', default='final', choices=sorted(R.QUALITY))
+    p.add_argument('--library', type=Path, help='a scene library folder: reuse its clips, add new renders to it')
+    p.add_argument('--preset', help='x264 preset for the video (default: medium, veryfast for drafts)')
     a = p.parse_args()
     steps = read_script(a.script)
     files = sorted(a.narration_dir.glob('*.wav')) if a.narration_dir else None
@@ -137,7 +165,8 @@ def main():
             raise SystemExit('No OpenAI key: set OPENAI_API_KEY or add it to studio/.streamlit/secrets.toml')
         gateway = ModelGateway(key, os.environ.get('VISION_MODEL', 'gpt-4.1-mini'), 6, cache_dir=a.out / 'planner-cache')
     plan_raw = json.loads(a.plan.read_text(encoding='utf-8')) if a.plan else None
-    report = build(steps, a.out, a.title or a.script.stem, files, a.narration, plan_raw, gateway, quality=a.quality)
+    report = build(steps, a.out, a.title or a.script.stem, files, a.narration, plan_raw, gateway, quality=a.quality,
+                   library=L.FolderLibrary(a.library) if a.library else None, preset=a.preset)
     print(json.dumps(report, indent=2, ensure_ascii=False))
 
 
