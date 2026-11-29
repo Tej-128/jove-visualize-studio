@@ -56,6 +56,8 @@ class KaggleNotebook(unittest.TestCase):
         self.assertNotIn('KAGGLE_KEY', src)
         self.assertNotIn('KAGGLE_API_TOKEN', src)
         self.assertIn("('cycles', 8, '1280x720')", src)
+        self.assertIn("'--device', 'gpu'", src)                     # never a crawl on the processor
+        self.assertIn(K.NO_GPU, src)
 
     def test_script_text_stays_in_the_app(self):
         plan = small_plan()
@@ -188,6 +190,46 @@ class KaggleRun(unittest.TestCase):
         self.run_with(client)
         self.assertEqual(client.deleted[0], (earlier[0], True))      # a stopped job's run, still queued
         self.assertNotIn((earlier[1], True), client.deleted)         # never anything that is not a Studio render
+
+    def test_an_earlier_run_still_rendering_is_removed_first(self):
+        earlier = 'someone/jove-3d-20261129-152608-632b50-3'
+        client = QueueKaggle(small_plan(), stall_first=False, earlier=[earlier])
+        queued = client.kernels_status
+        client.kernels_status = lambda ref: (types.SimpleNamespace(status=Status('RUNNING'), failure_message='')
+                                             if ref == earlier else queued(ref))
+        results, _, _ = self.run_with(client)
+        self.assertEqual(client.deleted[0], (earlier, True))         # a timed-out job's run, still using GPU time
+        self.assertTrue(all(r['code'] == 0 for r in results))
+
+    def test_a_machine_without_a_working_gpu_is_dropped_and_the_next_gpu_type_tried(self):
+        client = QueueKaggle(small_plan(), stall_first=False)
+        rendered = client.kernels_output
+
+        def output(ref, path, force=False, page_token=None):
+            if ref == client.refs[0]:                                # the first machine came without a usable GPU
+                (Path(path) / K.NO_GPU).write_text(json.dumps({'reason': 'this Kaggle machine has no graphics card'}))
+                return [], ''
+            return rendered(ref, path, force, page_token)
+
+        client.kernels_output = output
+        results, frames, _ = self.run_with(client)
+        self.assertEqual(client.machines, ['NvidiaTeslaT4', 'NvidiaL4X1'])
+        self.assertIn((client.refs[0], True), client.deleted)
+        self.assertTrue(all(r['code'] == 0 for r in results))
+        self.assertEqual(len(frames), len(client.plan['steps']))
+        client = QueueKaggle(small_plan(), stall_first=False)
+        client.kernels_output = lambda ref, path, force=False, page_token=None: (
+            (Path(path) / K.NO_GPU).write_text('{"reason": "Blender could not use any graphics card"}'), ([], ''))[1]
+        with self.assertRaisesRegex(RuntimeError, 'no working GPU: .*Blender could not use'):
+            self.run_with(client)
+        self.assertEqual(client.machines, list(K.MACHINES))          # every GPU type tried once, then a clear error
+
+    def test_a_run_past_the_time_limit_is_cancelled_on_kaggle(self):
+        client = FakeKaggle(small_plan())
+        client.kernels_status = lambda ref: types.SimpleNamespace(status=Status('RUNNING'), failure_message='')
+        with self.assertRaises(TimeoutError):
+            self.run_with(client, timeout=0.05)
+        self.assertEqual(client.deleted, [(client.metadata['id'], True)])
 
     def test_refused_push_and_failed_shots_are_reported(self):
         with self.assertRaisesRegex(RuntimeError, 'GPU quota'):

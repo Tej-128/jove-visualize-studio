@@ -33,7 +33,11 @@ QUALITY = {'draft': ('eevee', 8, '640x360'), 'preview': ('eevee', 16, '1280x720'
 MACHINE = 'NvidiaTeslaT4'                                   # Kaggle's "GPU T4 x2"
 PRIVATE_FIELDS = ('text', 'title', 'overlays', 'reason')    # script words stay in the app
 
-NOTEBOOK = r'''"""JoVE 3D render job: renders every shot of the embedded scene plan on the GPUs; one zip per shot in the output."""
+NO_GPU = 'no-gpu.json'                                      # left in a run's output when its machine had no usable GPU
+
+NOTEBOOK = r'''"""JoVE 3D render job: renders every shot of the embedded scene plan on the GPUs; one zip per shot in the output.
+A machine without a usable graphics card stops at once and leaves no-gpu.json, so Studio can try another GPU type
+instead of waiting hours for a render on the processor."""
 import base64, io, json, os, queue, shutil, subprocess, threading, time, zipfile
 from pathlib import Path
 T0 = time.time()
@@ -42,23 +46,24 @@ SHOTS = __SHOTS__            # [(id, frames)] longest first
 ENGINE, SAMPLES, RES = __QUALITY__
 BLENDER_URL = 'https://download.blender.org/release/Blender4.5/blender-4.5.17-linux-x64.tar.xz'
 WORK, TMP = Path('/kaggle/working'), Path('/kaggle/tmp')
+NO_GPU_EXIT = 3              # the engine's exit code when Blender finds no graphics card
 def log(*a): print(f'[{time.time() - T0:6.0f}s]', *a, flush=True)
 def sh(c): return subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+def no_gpu(reason, detail=''):
+    (WORK / 'no-gpu.json').write_text(json.dumps(dict(reason=reason, gpus=gpus, detail=detail[-2000:])))
+    log('NO GPU:', reason)
+def device_of(path):
+    for line in open(path, errors='replace'):
+        if line.startswith('BUILT step'):
+            return line.rsplit(', ', 1)[-1].strip()
+    return ''
 TMP.mkdir(parents=True, exist_ok=True)
 code = TMP / 'engine'
 zipfile.ZipFile(io.BytesIO(base64.b64decode(CODE))).extractall(code)
 gpus = [g for g in sh('nvidia-smi --query-gpu=name --format=csv,noheader').splitlines() if g.strip()]
 log('GPUs:', gpus or 'none')
-sh('apt-get -qq update && apt-get -qq install -y libxrender1 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 libxxf86vm1 '
-   'libxfixes3 libxkbcommon-x11-0 libwayland-client0 > /dev/null 2>&1')
-subprocess.run(f'curl -sSL {BLENDER_URL} | tar -xJ -C {TMP}', shell=True, check=True)
-blender = str(next(TMP.glob('blender-4.5*/blender')))
-log('Blender ready')
-jobs = queue.Queue()
-for shot in SHOTS:
-    jobs.put(shot)
-results = []
-def lane(gpu):
+results, blocked = [], []
+def lane(gpu, jobs, blender):
     while True:
         try:
             sid, frames = jobs.get_nowait()
@@ -67,18 +72,41 @@ def lane(gpu):
         out = TMP / f'step-{sid}'
         start = time.time()
         cmd = [blender, '-b', '--factory-startup', '-P', str(code / 'engine.py'), '--', '--plan', str(code / 'plan.json'),
-               '--step', sid, '--out', str(out), '--res', RES, '--engine', ENGINE, '--samples', str(SAMPLES), '--jpeg']
+               '--step', sid, '--out', str(out), '--res', RES, '--engine', ENGINE, '--samples', str(SAMPLES),
+               '--device', 'gpu', '--jpeg']
         with open(WORK / f'step-{sid}.log', 'w') as f:
             rc = subprocess.run(cmd, env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu)), stdout=f, stderr=subprocess.STDOUT).returncode
+        if rc == NO_GPU_EXIT:                # this card is unusable: leave the shot to the other cards
+            blocked.append(open(WORK / f'step-{sid}.log', errors='replace').read())
+            jobs.put((sid, frames))
+            log(f'GPU {gpu} unusable for Blender; step {sid} left to the other cards')
+            return
         n = len(list(out.glob('f_*')))
+        out.mkdir(parents=True, exist_ok=True)
         shutil.copy(WORK / f'step-{sid}.log', out / 'render.log')
         shutil.make_archive(str(WORK / f'step-{sid}'), 'zip', TMP, out.name)
-        results.append(dict(id=sid, code=rc, frames=n, seconds=round(time.time() - start, 1)))
-        log(f'step {sid} on GPU {gpu}: exit {rc}, {n}/{frames} frames, {time.time() - start:.0f}s')
-threads = [threading.Thread(target=lane, args=(g,)) for g in range(max(1, len(gpus)))]
-[t.start() for t in threads]
-[t.join() for t in threads]
-(WORK / 'results.json').write_text(json.dumps(results, indent=2))
+        device = device_of(WORK / f'step-{sid}.log')
+        results.append(dict(id=sid, code=rc, frames=n, seconds=round(time.time() - start, 1), gpu=gpu, device=device))
+        log(f'step {sid} on GPU {gpu} ({device or "?"}): exit {rc}, {n}/{frames} frames, {time.time() - start:.0f}s')
+def render_all():
+    sh('apt-get -qq update && apt-get -qq install -y libxrender1 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 libxxf86vm1 '
+       'libxfixes3 libxkbcommon-x11-0 libwayland-client0 > /dev/null 2>&1')
+    subprocess.run(f'curl -sSL {BLENDER_URL} | tar -xJ -C {TMP}', shell=True, check=True)
+    blender = str(next(TMP.glob('blender-4.5*/blender')))
+    log('Blender ready')
+    jobs = queue.Queue()
+    for shot in SHOTS:
+        jobs.put(shot)
+    threads = [threading.Thread(target=lane, args=(g, jobs, blender)) for g in range(max(1, len(gpus)))]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    if len(blocked) == len(threads):
+        no_gpu('Blender could not use any graphics card', blocked[0])
+    (WORK / 'results.json').write_text(json.dumps(results, indent=2))
+if gpus:
+    render_all()
+else:
+    no_gpu('this Kaggle machine has no graphics card')
 log('ALL DONE')
 '''
 
@@ -214,9 +242,13 @@ def gpu_name(machine):
     return GPU_NAMES.get(machine, machine)
 
 
+STALE = ('queued', 'new_script', 'running')                  # an earlier job's run that has not ended
+
+
 def clear_stale(k, log):
-    """Studio runs one job at a time, so a jove-3d notebook still waiting in Kaggle's queue belongs to a job that was
-    stopped (for example by an app restart). Delete it, so it neither holds the GPU slot nor starts later for nobody."""
+    """Studio runs one job at a time, so a jove-3d notebook still waiting or running on Kaggle belongs to a job that was
+    stopped (an app restart) or gave up on it (time limit). Delete it, so it neither holds the GPU slot nor uses GPU
+    hours for nobody."""
     try:
         listed = k.kernels_list(search='jove-3d', mine=True, page_size=50) or []
     except Exception as problem:                            # cleanup only
@@ -227,12 +259,31 @@ def clear_stale(k, log):
         if not ref.split('/')[-1].startswith('jove-3d-'):
             continue
         try:
-            waiting = status_of(k.kernels_status(ref)) in ('queued', 'new_script')
-            if waiting:
+            state = status_of(k.kernels_status(ref))
+            if state in STALE:
                 k.kernels_delete(ref, no_confirm=True)
-                log(f'Removed an earlier render still waiting in Kaggle\'s queue ({ref.split("/")[-1]})')
+                log(f'Removed an earlier render still {"running" if state == "running" else "waiting"} on Kaggle '
+                    f'({ref.split("/")[-1]})')
         except Exception as problem:
             log(f'Could not remove the earlier Kaggle render {ref} ({problem})')
+
+
+def no_gpu_reason(output):
+    """Why the run's machine could not render, if it left no-gpu.json; '' when it rendered."""
+    marker = Path(output) / NO_GPU
+    if not marker.exists():
+        return ''
+    try:
+        return str(json.loads(marker.read_text(encoding='utf-8')).get('reason') or 'no graphics card')
+    except (OSError, ValueError, AttributeError):
+        return 'no graphics card'
+
+
+def delete_run(k, ref, slug, log):
+    try:
+        k.kernels_delete(ref, no_confirm=True)
+    except Exception as problem:                            # best effort: the run ends by itself at Kaggle's limit
+        log(f'Could not cancel {slug} ({problem})')
 
 
 def call_off(k, ref, slug, log):
@@ -282,7 +333,8 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
 
     Kaggle's free GPUs sometimes sit in a queue for hours. A run that has not started after `patience` seconds
     (KAGGLE_QUEUE_MINUTES, default 15) is cancelled and pushed again on the next GPU type; types the account may not use
-    are skipped."""
+    are skipped, and so are types whose machine came without a usable graphics card. A run still going when this stops
+    (time limit, lost contact) is cancelled on Kaggle, so it does not keep using GPU hours."""
     config = config or {}
     k = client or api(config, log)
     user = (getattr(k, 'config_values', None) or {}).get('username') or config.get('KAGGLE_USERNAME')
@@ -295,44 +347,67 @@ def render_kaggle(plan, plan_path, renders, quality='final', log=print, config=N
     folder.mkdir(parents=True, exist_ok=True)
     (folder / 'render_job.py').write_text(notebook_source(plan, quality), encoding='utf-8')
     clear_stale(k, log)
-    choices, refused, attempt, started = list(machines), [], 0, time.monotonic()
-    while True:
-        if stop is not None and stop.is_set():
-            raise Cancelled('another GPU source finished first')
-        if not choices:
-            raise RuntimeError('Kaggle accepted none of the GPU types: ' + '; '.join(refused))
-        machine = choices[attempt % len(choices)]
-        attempt += 1
-        slug = base if attempt == 1 else f'{base}-{attempt}'
-        ref = f'{user}/{slug}'
-        (folder / 'kernel-metadata.json').write_text(json.dumps({
-            'id': ref, 'title': slug, 'code_file': 'render_job.py', 'language': 'python', 'kernel_type': 'script',
-            'is_private': True, 'enable_gpu': True, 'enable_tpu': False, 'enable_internet': True,
-            'machine_shape': machine, 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [],
-            'model_sources': []}), encoding='utf-8')
-        pushed = k.kernels_push(str(folder))
-        error = pushed.get('error') if isinstance(pushed, dict) else getattr(pushed, 'error', None)
-        if error:
-            refused.append(f'{gpu_name(machine)}: {error}')
-            log(f'Kaggle did not accept {gpu_name(machine)} ({error})')
-            choices.remove(machine)
-            attempt -= 1
-            continue
-        log(f'Kaggle job {slug} started on {gpu_name(machine)} ({len(plan["steps"])} shots, {quality})')
-        status, reply = wait_for(k, ref, slug, machine, started, timeout, poll, patience, log, stop)
-        if status != 'stalled':
-            break
-        following = choices[attempt % len(choices)]
-        log(f'No {gpu_name(machine)} GPU free on Kaggle after {int(patience // 60)} min; '
-            f'cancelling and trying {gpu_name(following)}')
-        try:
-            k.kernels_delete(ref, no_confirm=True)
-        except Exception as problem:
-            log(f'Could not cancel {slug} ({problem})')
+    choices, refused, unusable, started = list(machines), [], [], time.monotonic()
+    attempt, turn = 0, 0                                    # runs pushed (for their names); which GPU type is next
+    live = None                                             # (ref, slug) of a run that may still be on Kaggle
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                raise Cancelled('another GPU source finished first')
+            if not choices:
+                if unusable:
+                    raise RuntimeError('Kaggle gave no working GPU: ' + '; '.join(refused + unusable))
+                raise RuntimeError('Kaggle accepted none of the GPU types: ' + '; '.join(refused))
+            machine = choices[turn % len(choices)]
+            attempt += 1
+            slug = base if attempt == 1 else f'{base}-{attempt}'
+            ref = f'{user}/{slug}'
+            (folder / 'kernel-metadata.json').write_text(json.dumps({
+                'id': ref, 'title': slug, 'code_file': 'render_job.py', 'language': 'python', 'kernel_type': 'script',
+                'is_private': True, 'enable_gpu': True, 'enable_tpu': False, 'enable_internet': True,
+                'machine_shape': machine, 'dataset_sources': [], 'competition_sources': [], 'kernel_sources': [],
+                'model_sources': []}), encoding='utf-8')
+            pushed = k.kernels_push(str(folder))
+            error = pushed.get('error') if isinstance(pushed, dict) else getattr(pushed, 'error', None)
+            if error:
+                refused.append(f'{gpu_name(machine)}: {error}')
+                log(f'Kaggle did not accept {gpu_name(machine)} ({error})')
+                choices.remove(machine)
+                attempt -= 1
+                continue
+            live = (ref, slug)
+            log(f'Kaggle job {slug} started on {gpu_name(machine)} ({len(plan["steps"])} shots, {quality})')
+            status, reply = wait_for(k, ref, slug, machine, started, timeout, poll, patience, log, stop)
+            if status == 'stalled':
+                turn += 1
+                following = choices[turn % len(choices)]
+                log(f'No {gpu_name(machine)} GPU free on Kaggle after {int(patience // 60)} min; '
+                    f'cancelling and trying {gpu_name(following)}')
+                delete_run(k, ref, slug, log)
+                live = None
+                continue
+            live = None                                     # the run has ended on Kaggle
+            output = folder / f'output-{attempt}'
+            output.mkdir(parents=True, exist_ok=True)
+            download_output(k, ref, output)
+            reason = no_gpu_reason(output)
+            if not reason:
+                break
+            unusable.append(f'{gpu_name(machine)}: {reason}')
+            choices.remove(machine)                         # the next type in order moves up to this turn
+            log(f'Kaggle gave {gpu_name(machine)} without a working graphics card ({reason}); ' +
+                (f'trying {gpu_name(choices[turn % len(choices)])}' if choices else 'no other GPU type left'))
+            delete_run(k, ref, slug, log)
+    except Cancelled:
+        raise                                               # call_off has already cancelled the run
+    except BaseException:
+        if live:
+            log(f'Cancelling the Kaggle job {live[1]} so it stops using GPU time')
+            delete_run(k, *live, log)
+        raise
     failure = failure_of(reply)
-    download_output(k, ref, folder)
-    results = json.loads((folder / 'results.json').read_text()) if (folder / 'results.json').exists() else []
-    for z in sorted(folder.glob('step-*.zip')):
+    results = json.loads((output / 'results.json').read_text()) if (output / 'results.json').exists() else []
+    for z in sorted(output.glob('step-*.zip')):
         with zipfile.ZipFile(z) as archive:
             archive.extractall(renders)
     for s in plan['steps']:

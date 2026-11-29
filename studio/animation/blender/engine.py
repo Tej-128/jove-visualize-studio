@@ -1,8 +1,11 @@
 """3D engine entry point: build one step of a scene plan in Blender and render it.
 
 usage: blender -b --factory-startup -P engine.py -- --plan plan.json --step 3 --out DIR
-       [--res 1280x720] [--engine cycles|eevee] [--samples 8] [--device auto|cpu] [--every 1] [--jpeg]
+       [--res 1280x720] [--engine cycles|eevee] [--samples 8] [--device auto|cpu|gpu] [--every 1] [--jpeg]
        [--frames 1,60,120]   (render only these shot frames, for quick checks)
+
+--device gpu is for rented GPU machines: if Blender finds no graphics card it stops at once with exit code 3 instead of
+crawling through the shot on the processor.
 
 Writes DIR/f_####.png (or .jpg) and DIR/meta.json (per-frame facts for the overlays, already fitted to the shot).
 Behaviour templates are authored at a design length; the shot is time-scaled to the plan's length (0.6x to 1.6x) and
@@ -15,6 +18,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+NO_GPU_EXIT = 3                                             # --device gpu on a machine without a usable graphics card
 sys.path.insert(0, str(HERE))
 import bpy  # noqa: E402
 
@@ -66,7 +70,7 @@ def main():
     p.add_argument('--res', default='1280x720')
     p.add_argument('--engine', default='cycles', choices=('cycles', 'eevee'))
     p.add_argument('--samples', type=int, default=8)
-    p.add_argument('--device', default='auto', choices=('auto', 'cpu'))
+    p.add_argument('--device', default='auto', choices=('auto', 'cpu', 'gpu'))
     p.add_argument('--every', type=int, default=1)
     p.add_argument('--frames', default='', help='comma list of shot frames to render instead of the animation')
     p.add_argument('--jpeg', action='store_true')
@@ -96,7 +100,10 @@ def main():
     sc.frame_start, sc.frame_end, sc.frame_step = 1, frames, max(1, a.every)
     device = 'EEVEE'
     if a.engine == 'cycles':
-        found = gpu_device() if a.device == 'auto' else ''
+        found = gpu_device() if a.device != 'cpu' else ''
+        if a.device == 'gpu' and not found:
+            print(f'NO GPU: Blender found no graphics card for step {a.step}; not rendering on the processor', flush=True)
+            sys.exit(NO_GPU_EXIT)
         if found:
             sc.cycles.device = 'GPU'
             if hasattr(sc.cycles, 'denoising_use_gpu'):
