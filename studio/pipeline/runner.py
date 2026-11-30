@@ -99,6 +99,15 @@ class Jobs:
         if state['owner']!=owner:raise PermissionError('This project belongs to another user')
         return state
 
+    def save_3d_feedback(self,ident,owner,text,config):
+        """Append the user's comment on this 3D video to the shared feedback file the Head of Animation review reads."""
+        self.state(ident,owner)
+        from .storage import DriveStore
+        from animation.review import add_feedback
+        source=self.root/ident/'input.txt'
+        title=(source.read_text(encoding='utf-8').strip().splitlines() or ['3D video'])[0] if source.exists() else '3D video'
+        add_feedback(DriveStore(config['google_service_account']),config['OUTPUT_FOLDER_ID'],self.root/ident,title,text)
+
     def file(self,ident,owner,name):
         self.state(ident,owner)
         if name not in {'preview.mp4','editable-package.zip','report.json','matches.xlsx','matches.json','state.json','audio-adjustments.json','coverage.json','quality.json','edit_plan.json','review.json','review.md'}:

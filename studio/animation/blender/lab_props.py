@@ -233,11 +233,11 @@ def fridge(name, location=(0, 0, 0)):
     root = W.link(bpy.data.objects.new(name, None))
     root.location = location
     white = W.mat('fridge_white', (0.95, 0.96, 0.97), 0.35, coat=0.2)
-    inner = W.mat('fridge_inner', (0.86, 0.90, 0.95), 0.5)
+    inner = W.mat('fridge_inner', W.IDENTITY['inner'], 0.5)     # tinted inside, so white labware stands out in it
     Wd, D, H = 0.46, 0.40, 0.55
     W.box(name + '_back', (Wd, 0.02, H), 0.004, [inner], root, (0, D / 2, H / 2))
     for sx in (-1, 1):
-        W.box(name + '_side', (0.02, D, H), 0.004, [white], root, (sx * Wd / 2, 0, H / 2))
+        W.box(name + '_side', (0.02, D, H), 0.004, [inner], root, (sx * Wd / 2, 0, H / 2))
     W.box(name + '_top', (Wd + 0.02, D, 0.02), 0.004, [white], root, (0, 0, H))
     W.box(name + '_floor', (Wd, D, 0.02), 0.004, [inner], root, (0, 0, 0.01))
     shelf_z = 0.16

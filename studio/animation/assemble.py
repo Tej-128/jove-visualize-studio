@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,27 @@ FONTS = {True: ('C:/Windows/Fonts/segoeuib.ttf', '/usr/share/fonts/truetype/deja
          False: ('C:/Windows/Fonts/segoeui.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
                  '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', 'DejaVuSans.ttf')}
 _font_cache = {}
+
+
+def cpu_budget():
+    """Cores this process can really use: a hosted app sees every core of its machine but its container quota allows
+    only a few, and ffmpeg sizes its threads, and with them its frame buffers, by the cores it sees."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:                                  # Windows and macOS
+        n = os.cpu_count() or 2
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()[:2]
+        if quota != 'max':
+            n = min(n, max(1, round(int(quota) / int(period))))
+    except (OSError, ValueError):
+        pass
+    return n
+
+
+# The final video decodes every shot, title and overlay at once: with a thread per core it took 2.3 GB on a 16-core
+# laptop, with two threads 1.2 GB. The free Studio host allows about 2.7 GB for everything, so ffmpeg stays at four.
+THREADS = str(max(1, min(4, cpu_budget())))
 
 
 def font(size, bold=True):
@@ -311,7 +333,13 @@ def ov_condition(layer, o, step, f, n, k, meta):
     if alpha <= 0.01:
         return layer
     rows = [r for r in (('clock', duration), ('thermo', temperature)) if r[1]]
-    x, y, w = W - 560, 170, 488
+    size = 40                                               # the card grows to fit its text ("Overnight incubation")
+    widest = max(font(size).getlength(text) for _, text in rows)
+    if widest > 640:                                        # and very long text gets smaller type, not a huge card
+        size = max(28, int(size * 640 / widest))
+        widest = max(font(size).getlength(text) for _, text in rows)
+    w = max(488, int(widest) + 168)
+    x, y = W - 72 - w, 170
     h = 40 + 96 * len(rows)
     layer = card(layer, x, y, w, h, alpha)
     d = ImageDraw.Draw(layer)
@@ -329,7 +357,7 @@ def ov_condition(layer, o, step, f, n, k, meta):
             d.rounded_rectangle((cx - 9, cy - 32, cx + 9, cy + 12), radius=9, outline=ink(PURPLE), width=5)
             d.ellipse((cx - 17, cy + 6, cx + 17, cy + 40), fill=ink(PURPLE))
             d.rectangle((cx - 3, cy - 10, cx + 3, cy + 14), fill=ink(PURPLE))
-        d.text((x + 120, cy), text, font=font(40), fill=ink(INK), anchor='lm')
+        d.text((x + 120, cy), text, font=font(size), fill=ink(INK), anchor='lm')
     return layer
 
 
@@ -373,6 +401,7 @@ def overlay_frame(step, f, n, meta, left):
 def encoder(ffmpeg, dest, alpha=False, preset='medium'):
     args = [ffmpeg, '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba' if alpha else 'rgb24', '-s', f'{W}x{H}',
             '-r', str(FPS), '-i', '-']
+    args += ['-threads', THREADS]
     args += ['-c:v', 'qtrle', '-pix_fmt', 'argb', str(dest)] if alpha else [
         '-c:v', 'libx264', '-preset', preset, '-crf', '16', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(dest)]
     return subprocess.Popen(args, stdin=subprocess.PIPE)
@@ -390,9 +419,9 @@ def encode_shot(ffmpeg, frames_dir, dest, length, preset='medium'):
     pattern, have = frame_pattern(frames_dir)
     pad = max(0, length - have)
     vf = f'scale={W}:{H}:flags=lanczos,unsharp=5:5:0.35' + (f',tpad=stop_mode=clone:stop={pad}' if pad else '')
-    subprocess.run([ffmpeg, '-v', 'error', '-y', '-framerate', str(FPS), '-i', str(pattern), '-vf', vf,
-                    '-frames:v', str(length), '-c:v', 'libx264', '-preset', preset, '-crf', '16', '-pix_fmt', 'yuv420p',
-                    '-movflags', '+faststart', str(dest)], check=True)
+    subprocess.run([ffmpeg, '-v', 'error', '-y', '-threads', THREADS, '-framerate', str(FPS), '-i', str(pattern),
+                    '-vf', vf, '-frames:v', str(length), '-threads', THREADS, '-c:v', 'libx264', '-preset', preset,
+                    '-crf', '16', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(dest)], check=True)
     return have
 
 
@@ -405,13 +434,10 @@ def graphic(ffmpeg, dest, n, draw):
 
 
 def preview(out, ffmpeg, timeline, vo, frames, dest, ending=True, preset='medium'):
-    args = [ffmpeg, '-v', 'error', '-y']
-    for t in timeline:
-        args += ['-i', str(out / t['shot'])]
-    for t in timeline:
-        args += ['-i', str(out / t['graphic'])]
-    for t in timeline:
-        args += ['-i', str(out / t['overlay'])]
+    args = [ffmpeg, '-v', 'error', '-y', '-filter_complex_threads', THREADS]
+    for key in ('shot', 'graphic', 'overlay'):
+        for t in timeline:
+            args += ['-threads', THREADS, '-i', str(out / t[key])]
     args += ['-i', str(vo)]
     n, d = len(timeline), 2 * 6 / FPS
     chain, prev, acc = [], '[0:v]', timeline[0]['length'] / FPS
@@ -431,7 +457,7 @@ def preview(out, ffmpeg, timeline, vo, frames, dest, ending=True, preset='medium
         prev = '[vend]'
     chain.append(f"[{3 * n}:a]apad=whole_dur={frames / FPS:.4f}[aend]")
     args += ['-filter_complex', ';'.join(chain), '-map', prev, '-map', '[aend]', '-frames:v', str(frames), '-r', str(FPS),
-             '-c:v', 'libx264', '-preset', preset, '-crf', '17', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+             '-threads', THREADS, '-c:v', 'libx264', '-preset', preset, '-crf', '17', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
              '-movflags', '+faststart', '-t', f'{frames / FPS:.4f}', str(dest)]
     subprocess.run(args, check=True)
 

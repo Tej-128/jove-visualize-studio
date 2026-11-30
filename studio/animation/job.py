@@ -39,7 +39,7 @@ def technical_checks(plan, results, summary):
 
 def build(steps, out, title, narration_files=None, narration_file=None, plan_raw=None, gateway=None, references=None,
           quality='final', backend='local', log=print, render_results=None, renderer=None, library=None,
-          preset=None, library_key=None):
+          preset=None, library_key=None, identity=None, avoid_identities=()):
     """steps: [(number, text)]. Returns the job report (also written to out/report.json).
 
     With a scene `library`, shots it already holds are placed from it (no GPU), only the rest are rendered, and newly
@@ -72,6 +72,8 @@ def build(steps, out, title, narration_files=None, narration_file=None, plan_raw
         plan_raw, reasons = PL.plan_script([(n, text, d) for (n, text), d in zip(steps, durations)], gateway, title, references)
     plan, issues = P.validate(plan_raw)
     P.assign_frames(plan, spans)
+    plan['identity'] = (identity if identity in P.IDENTITY_NAMES else
+                        P.choose_identity(library_key or title, avoid_identities))      # the video's own look
     plan_path = out / 'plan.json'
     plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding='utf-8')
     stage('plan', t)

@@ -129,6 +129,27 @@ class Storage(unittest.TestCase):
             self.assertEqual(info['quality'], 'final')
 
 
+class SameScript(unittest.TestCase):
+    def test_clips_of_one_script_are_placed_without_mixing_their_frames(self):
+        plan = plate_plan()
+        colours = {'01': (200, 20, 20), '02': (20, 200, 20), '03': (20, 20, 200)}
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            lib = L.FolderLibrary(tmp / 'lib')
+            for s in plan['steps']:                                    # every clip carries the same script key
+                lib.put(L.pack(s, fake_render(s, tmp / f"r{s['id']}", color=colours[s['id']]), 'final', tmp / 'z',
+                               uid='abcd1234'))
+            placed = L.fill(lib, plan, tmp / 'renders', 'final', log=lambda m: None, key='abcd1234')
+            self.assertEqual(sorted(placed), ['01', '02', '03'])
+            for s in plan['steps']:
+                frames = sorted((tmp / 'renders' / f"step-{s['id']}").glob('f_*.jpg'))
+                self.assertEqual(len(frames), s['frames'])
+                for f in (frames[0], frames[len(frames) // 2], frames[-1]):
+                    r, g, _ = Image.open(f).convert('RGB').getpixel((5, 5))
+                    want = colours[s['id']]
+                    self.assertLess(abs(r - want[0]) + abs(g - want[1]), 60, (s['id'], f.name, (r, g)))
+
+
 class JobWithLibrary(unittest.TestCase):
     def test_library_shots_are_reused_only_the_rest_rendered_and_then_added(self):
         plan = plate_plan()

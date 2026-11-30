@@ -37,14 +37,45 @@ def level(obj, keys):
         obj.keyframe_insert('hide_render', frame=f)
 
 
+def held_radius(obj, grip_point, half_width=0.03):
+    """Radius of obj (and its parts) round its vertical axis through grip_point, the widest across the height the hand
+    covers (grip height +- half_width, obj space). Measured where mesh edges cross each height, so a long smooth
+    handle with vertices only at its ends is measured correctly."""
+    bpy.context.view_layer.update()
+    inv = obj.matrix_world.inverted()
+    g = Vector(grip_point)
+    heights = [g.z + half_width * k / 2 for k in (-2, -1, 0, 1, 2)]
+    r = 0.0
+    for o in [obj] + list(obj.children_recursive):
+        if o.type != 'MESH' or o.hide_render:
+            continue
+        m = inv @ o.matrix_world
+        pts = [m @ v.co for v in o.data.vertices]
+        for e in o.data.edges:
+            a, b = pts[e.vertices[0]], pts[e.vertices[1]]
+            for z in heights:
+                if min(a.z, b.z) <= z <= max(a.z, b.z):
+                    p = a if abs(b.z - a.z) < 1e-9 else a.lerp(b, (z - a.z) / (b.z - a.z))
+                    r = max(r, math.hypot(p.x - g.x, p.y - g.y))
+    return r
+
+
 def hand_holding(obj, mats, grip_point, pose='grip', turn=-20.0):
-    """A gloved right hand parented to obj, its fist round grip_point (obj space), thumb up (as for a vertical tube)."""
+    """A gloved right hand parented to obj, its fist round grip_point (obj space), thumb up (as for a vertical tube).
+    A handle (8 mm radius or more) is measured, and the fingers close round its surface instead of sinking into it."""
+    centre = GRIP['grip']
+    if pose == 'grip':
+        radius = held_radius(obj, grip_point)
+        if radius > 0.025:                              # too wide for a handle (a blade or body nearby): measure only
+            radius = held_radius(obj, grip_point, 0.0)  # at the grip height itself
+        if 0.008 <= radius <= 0.025:
+            pose, centre = W.wrap(radius)
     hand = W.hand('handR', mats, pose, 1)
     hand.parent = obj
     hand.rotation_mode = 'QUATERNION'
     r = Quaternion((0, 0, 1), math.radians(turn)) @ SIDE_GRIP.to_quaternion()
     hand.rotation_quaternion = r
-    hand.location = Vector(grip_point) - r @ GRIP['grip']
+    hand.location = Vector(grip_point) - r @ centre
     return hand
 
 

@@ -31,7 +31,8 @@ FOLDER = '3d-library'
 QUALITY_RANK = {'draft': 0, 'preview': 1, 'final': 2, 'final_hd': 3}
 OVERLAY_ONLY = {'fill_plate': {'volume_ul'}, 'wash_plate': {'volume_ul'}, 'incubate': {'temperature'}}
 STATE_KEYS = {'fly_assay': ('count', 'taps', 'mark_cm', 'trials'), 'plate_assay': ('plate_cols', 'plate_color', 'sealed'),
-              'worm_assay': ('dish_marked', 'dish_square', 'worms_at')}
+              'worm_assay': ('dish_marked', 'dish_square', 'worms_at'),
+              'tube_chem': ('tube_color', 'tube_level', 'radio')}
 SLOWEST = 1.6                     # a clip plays at most this much slower; past that its last frame is held
 NAME = re.compile(r'^(?P<template>[a-z_]+)~(?P<look>[a-z]+)~(?P<sig>[0-9a-f]{12})~(?P<colors>[a-z+]+)~(?P<quality>[a-z_]+)~'
                   r'(?P<frames>\d+)~(?P<uid>[0-9a-f]{8})\.zip$')
@@ -201,7 +202,9 @@ def pack(shot, frames_dir, quality, dest_folder, jpeg_quality=95, uid=None):
 
 def unpack(zip_path, dest):
     dest = Path(dest)
-    dest.mkdir(parents=True, exist_ok=True)
+    if dest.exists():                                       # never mix a clip's frames with an earlier clip's
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             if not re.match(r'^(f_\d+\.jpg|meta\.json|clip\.json)$', info.filename):
@@ -284,7 +287,8 @@ def fill(library, plan, renders, quality, log=print, key=None):
             record, match = choose(shot, records, quality, used, approximate=not key)
             if not record:
                 continue
-            clip_dir = library.fetch(record, Path(tmp) / record['uid'])
+            # One folder per clip: clips of one script share their uid, and placed frames are hard links into it.
+            clip_dir = library.fetch(record, Path(tmp) / Path(record['name']).stem)
             info = place(clip_dir, shot, renders / f"step-{shot['id']}")
             used.add(record['name'])
             placed[shot['id']] = dict(info, clip=record['name'], match=match)
