@@ -174,6 +174,13 @@ with tabs[1]:
                         if is_3d:cfg['OUTPUT_STYLE']='animation_3d'   # a 3D project reruns as 3D, reusing its narration
                         manager().resume(ident,email,cfg);st.rerun()
                     except (ValueError,PermissionError) as exc:st.error(str(exc))
+                if is_3d and state['status']=='needs_review':
+                    with st.expander('Feedback for the 3D reviewer'):
+                        st.caption('Saved to the shared feedback file. The Head of Animation review checks every future video for it.')
+                        note=st.text_area('What should change?',key='feedback-'+ident)
+                        if st.button('Save feedback',key='save-feedback-'+ident,disabled=not note.strip()):
+                            try:manager().save_3d_feedback(ident,email,note,settings());st.success('Feedback saved.')
+                            except (ValueError,PermissionError,OSError) as exc:st.error(str(exc))
             if state.get('issues') and state['status'] in {'needs_review','failed'}:
                 st.warning('Review the listed visual and timing limitations before production use.')
                 st.dataframe(state['issues'],hide_index=True,use_container_width=True)

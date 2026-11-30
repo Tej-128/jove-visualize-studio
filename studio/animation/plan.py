@@ -15,6 +15,18 @@ FPS = 30
 HANDLE = 6                 # frames each side of a cut, for 12-frame dissolves
 END_HOLD = 90              # the last image stays up 3 s after the narration (results stay readable)
 LOOKS = ('lab', 'studio', 'cold')
+# Per-video visual identities (blender/world.py IDENTITIES): bench, walls, stage and fridge interiors. Each video gets
+# its own, never one a recent video used, so different videos don't look like repeats.
+IDENTITY_NAMES = ('slate', 'sage', 'sand', 'steel', 'plum', 'teal')
+
+
+def choose_identity(key, avoid=()):
+    """The video's identity: the same for the same key (so re-runs and reused shots match), and never one of `avoid`
+    (the identities of recent videos) while another is free."""
+    import hashlib
+    start = int(hashlib.sha256(str(key).encode('utf-8')).hexdigest(), 16) % len(IDENTITY_NAMES)
+    order = IDENTITY_NAMES[start:] + IDENTITY_NAMES[:start]
+    return next((name for name in order if name not in set(avoid)), order[0])
 REAGENTS = ('clear', 'blue', 'pink', 'yellow', 'green', 'purple', 'orange', 'red', 'white', 'amber', 'wash')   # lab_props.REAGENT
 
 
@@ -231,6 +243,80 @@ CATALOGUE = {
         summary='Count worms under a stereo microscope: the plate on the lit stage, then the view showing worms at IA, T and S.',
         params=dict(),
         overlays=('point_labels',)),
+    # ---- tube chemistry family (antibody conjugation, chelators, radiolabelling, purification in microtubes)
+    'bench_overview': dict(
+        family='tube_chem', design_frames=0, look='lab', motion_blur=False,
+        summary='Opening view of the bench for a conjugation or radiolabelling protocol: antibody and chelator tubes in a '
+                'rack, buffer, a desalting column, a heated shaker and, for radiolabelling, the lead shield with the '
+                'isotope in its lead pig; the camera glides along. For a purpose or overview statement.',
+        params=dict(radio=P('choice', 'yes', choices=('yes', 'no'), help='yes when the protocol uses a radioisotope')),
+        overlays=()),
+    'add_to_tube': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Add one to three liquids to a 1.5 mL reaction tube in a rack with a pipette, one after another; the level '
+                'rises and the contents take the colour of a coloured addition (a buffer only thins it); optionally mix '
+                'by pipetting. Also for preparing a solution in a tube or dissolving a reagent in a solvent.',
+        params=dict(additions=P('texts', ['clear'], max_items=3,
+                                help=f'colour of each liquid added, in order, from: {", ".join(REAGENTS)}; clear for '
+                                     'buffers and water, a visible colour for an antibody, protein or chelator'),
+                    new_tube=P('choice', 'no', choices=('yes', 'no'), help='yes when the step starts with an empty tube'),
+                    mix=P('choice', 'no', choices=('yes', 'no'), help='mix by pipetting up and down at the end')),
+        overlays=('value_label',)),
+    'adjust_ph': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Bring the tube to a target pH: small aliquots of base or acid are added one at a time, the tube is mixed, '
+                'and a drop on a pH strip is compared with the colour chart. With aliquots 0, only mix and check the pH.',
+        params=dict(target=P('text', '7', help='target pH or range, e.g. 8.8-9 or 6.8-7.5'),
+                    aliquots=P('int', 3, 0, 5, help='small additions; 0 when the step only mixes and checks the pH')),
+        overlays=('value_label',)),
+    'vortex_sonicate': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Dissolve or mix thoroughly: the closed tube floats in an ultrasonic bath (rings and bubbles) and/or is '
+                'held on a vortex mixer while the liquid swirls.',
+        params=dict(mode=P('choice', 'both', choices=('vortex', 'sonicate', 'both'))),
+        overlays=()),
+    'heat_shake': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Incubate a tube on an agitating heating block (thermomixer): the tube is pressed into the block, the '
+                'display shows temperature, speed and time, and the block shakes while time passes.',
+        params=dict(temperature=P('text', '37 °C'), rpm=P('int', 350, 0, 2000, help='shaking speed'),
+                    duration=P('text', '30 min')),
+        overlays=('condition',)),
+    'desalt_column': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Purify on a size-exclusion desalting column (e.g. PD-10) on a stand: load the reaction mixture onto the '
+                'resin (a coloured band forms) and/or elute it with buffer (the band travels down and drips into the '
+                'collection tube).',
+        params=dict(phase=P('choice', 'both', choices=('load', 'elute', 'both')),
+                    color=P('choice', 'purple', choices=REAGENTS, help='colour of the product band (a visible colour)')),
+        overlays=('value_label',)),
+    'measure_uv': dict(
+        family='tube_chem', design_frames=0, look='lab', motion_blur=False,
+        summary='Measure the concentration with a UV-vis spectrophotometer: a small drop on the pedestal, the arm closes '
+                'and the absorbance spectrum with its 280 nm peak appears on the screen.',
+        params=dict(reading=P('text', '', help='value shown on the screen if the script gives one, else empty')),
+        overlays=('value_label',)),
+    'spin_filter': dict(
+        family='tube_chem', design_frames=0, look='lab', motion_blur=False,
+        summary='Concentrate or purify in a centrifugal filter unit (e.g. Amicon): the sample goes into the filter insert, '
+                'the unit spins in a centrifuge, and afterwards clear filtrate sits below while the coloured product '
+                'stays above the membrane.',
+        params=dict(cutoff=P('text', '10 kDa', help='molecular weight cut-off'),
+                    color=P('choice', 'purple', choices=REAGENTS, help='colour of the product (a visible colour)')),
+        overlays=('value_label',)),
+    'store_cold': dict(
+        family='tube_chem', design_frames=0, look='cold', motion_blur=False,
+        summary='Store a tube cold: wrapped in foil if it must stay in the dark, set in a freezer box, and the box goes '
+                'into the freezer; the door closes.',
+        params=dict(temperature=P('text', '-20 °C'), dark=P('choice', 'yes', choices=('yes', 'no')),
+                    duration=P('text', '', help='e.g. until use, overnight')),
+        overlays=('condition',)),
+    'radio_dispense': dict(
+        family='tube_chem', design_frames=0, look='studio', motion_blur=False,
+        summary='Dispense a radioisotope behind lead shielding: the vial sits in an open lead pig, a pipette transfers the '
+                'solution into the reaction tube, and the dose calibrator shows the activity.',
+        params=dict(activity=P('text', '', help='activity shown on the dose calibrator, e.g. 74-111 MBq')),
+        overlays=('value_label',)),
     'show': dict(
         family='general', design_frames=0, look='studio', motion_blur=False,
         summary='Fallback: the step\'s main objects on the bench with a slow camera move and a label. Used when no '
@@ -268,7 +354,8 @@ def short_title(text, limit=40):
 
 FAMILY_STATE = dict(count=20, taps=3, mark_cm=8.0, trials=7,                  # fly assay
                     plate_cols=0, plate_color='clear', sealed=False,            # plate assay
-                    dish_marked=False, dish_square=False, worms_at='spread')    # worm assay
+                    dish_marked=False, dish_square=False, worms_at='spread',    # worm assay
+                    tube_color='clear', tube_level=0.0, radio=False)            # tube chemistry
 
 
 def continuity(steps):
@@ -302,6 +389,23 @@ def continuity(steps):
             now['dish_square'] = True
         elif t == 'spot_plate' and p.get('content') == 'worms':
             now['worms_at'] = 'S'
+        elif t == 'add_to_tube':
+            adds = [a for a in p['additions'] if a in REAGENTS] or ['clear']
+            level = 0.0 if p['new_tube'] == 'yes' else now['tube_level']
+            colour = now['tube_color'] if level > 0.01 else adds[0]
+            for a in adds:
+                level = min(1.8, level + (0.9 if level < 0.01 else 0.35))
+                if a not in FAINT and colour in FAINT + ('wash',):
+                    colour = a                              # the first coloured liquid shows; later ones only tint it
+            now.update(tube_level=round(level, 2), tube_color=colour)
+        elif t == 'adjust_ph':
+            now['tube_level'] = round(min(1.8, max(0.4, now['tube_level'] or 0.9) + 0.04 * p['aliquots']), 2)
+        elif t == 'radio_dispense':
+            now.update(radio=True, tube_level=0.35, tube_color='clear')
+        elif t == 'desalt_column' and p['phase'] in ('elute', 'both'):
+            now.update(tube_level=0.9, tube_color=p['color'] if p['color'] not in FAINT else 'purple')
+        elif t == 'spin_filter':
+            now['tube_level'] = 0.6
 
 
 VISIBLE = ('purple', 'blue', 'green', 'pink', 'orange', 'yellow', 'amber', 'red')   # stand out in a white plate

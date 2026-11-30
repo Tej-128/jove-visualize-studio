@@ -25,6 +25,27 @@ FLY_BODY = (0.80, 0.60, 0.34)
 FLY_DARK = (0.30, 0.19, 0.10)
 FLY_EYE = (0.80, 0.06, 0.04)
 
+# Per-video visual identity: each video gets its own set (bench, walls, background panel, presentation stage, the
+# inside of fridges and incubators, the shelf arrangement), so two videos never look like repeats of each other. Every
+# bench is a mid-to-dark resin tone, so white and clear labware always stands out against it; gloves and lab coat stay the house style.
+# plan.choose_identity() picks one per video (plan['identity']); the engine sets IDENTITY before it builds a shot.
+# stage: (backdrop bottom, backdrop top, floor) of the dark presentation stage.
+IDENTITIES = {
+    'slate': dict(bench=(0.36, 0.40, 0.46), wall=(0.72, 0.77, 0.84), panel=(0.80, 0.75, 0.94), inner=(0.34, 0.42, 0.55),
+                  stage=((0.05, 0.05, 0.14), (0.25, 0.19, 0.48), (0.07, 0.07, 0.14)), seed=7),
+    'sage': dict(bench=(0.36, 0.44, 0.39), wall=(0.78, 0.83, 0.78), panel=(0.66, 0.84, 0.76), inner=(0.32, 0.45, 0.41),
+                 stage=((0.03, 0.08, 0.07), (0.10, 0.32, 0.28), (0.04, 0.09, 0.08)), seed=11),
+    'sand': dict(bench=(0.46, 0.41, 0.35), wall=(0.85, 0.81, 0.75), panel=(0.95, 0.80, 0.66), inner=(0.48, 0.42, 0.36),
+                 stage=((0.08, 0.05, 0.04), (0.38, 0.22, 0.16), (0.10, 0.07, 0.06)), seed=23),
+    'steel': dict(bench=(0.30, 0.33, 0.37), wall=(0.66, 0.71, 0.78), panel=(0.64, 0.77, 0.95), inner=(0.30, 0.36, 0.46),
+                  stage=((0.03, 0.05, 0.10), (0.10, 0.22, 0.42), (0.05, 0.06, 0.10)), seed=31),
+    'plum': dict(bench=(0.40, 0.36, 0.44), wall=(0.80, 0.76, 0.84), panel=(0.86, 0.70, 0.86), inner=(0.40, 0.34, 0.46),
+                 stage=((0.07, 0.03, 0.08), (0.32, 0.14, 0.36), (0.09, 0.05, 0.10)), seed=43),
+    'teal': dict(bench=(0.31, 0.42, 0.44), wall=(0.75, 0.83, 0.85), panel=(0.98, 0.84, 0.60), inner=(0.28, 0.42, 0.46),
+                 stage=((0.02, 0.07, 0.09), (0.06, 0.30, 0.36), (0.03, 0.08, 0.10)), seed=59),
+}
+IDENTITY = IDENTITIES['slate']
+
 TUBE_R, TUBE_WALL, TUBE_L = 0.0125, 0.0012, 0.20   # climbing tube: 25 mm wide, 20 cm tall
 MARK_Z = 0.08                                       # scoring line 8 cm above the base
 FLY_SCALE = 1.8                                     # flies drawn larger than life so they read on screen
@@ -153,8 +174,8 @@ def materials():
         glove=mat('glove', GLOVE, 0.46, coat=0.08, sheen=0.25, sss=0.02),
         coat=mat('coat', COAT, 0.85, sheen=0.4, bump=(900.0, 0.15)),
         cuff=mat('cuff', CUFF, 0.9, sheen=0.3, bump=(1400.0, 0.25)),
-        bench=mat('bench', BENCH, 0.28, coat=0.3),
-        wall=mat('wall', WALL, 0.85),
+        bench=mat('bench', IDENTITY['bench'], 0.28, coat=0.3),
+        wall=mat('wall', IDENTITY['wall'], 0.85),
         shelf=mat('shelf', (0.90, 0.91, 0.92), 0.4),
         clear=mat_glass('clear'),
         glass=mat_glass('glass', (0.95, 0.975, 1.0), 0.45),
@@ -505,11 +526,40 @@ POSES = {   # finger bends per joint (deg); thumb: (swing across the palm, bend,
     'pinch': ((38, 55, 35), (32, 25, 20)),
     'hold': ((26, 34, 20), (26, 18, 12)),          # relaxed, slightly curled: holding a plate or a box by its edge
 }
+_wraps = {}
+
+
+def wrap(radius, clearance=0.0010):
+    """Finger bends that close the glove round a handle of `radius` (m) without cutting into it, and the handle's
+    axis point in the hand's frame (the axis runs along the hand's Y, across the palm). The full 'grip' fist closes
+    almost to nothing, which sank every finger about a centimetre into a pipette handle."""
+    key = round(radius, 5)
+    if key not in _wraps:
+        (cg, tg), (co, to) = POSES['grip'], POSES['open']
+        best = (0.0, 'grip', Vector((0.088, 0.0, -0.030)))
+        for i in range(13):                     # the handle lies across the palm, on the wrist side of the knuckles
+            cx = 0.045 + 0.0025 * i
+            t = min(1.0, (cx - PALM_X[1]) / (min(KNUCKLE_X) - PALM_X[1]))
+            cz = PALM_Z[1][1] + (PALM_Z[2][1] - PALM_Z[1][1]) * t - radius - clearance
+            for k in range(60, 0, -1):                               # most closed first
+                s = k / 60
+                if s <= best[0]:
+                    break
+                pose = (tuple(o + (c - o) * s for o, c in zip(co, cg)), tuple(o + (c - o) * s for o, c in zip(to, tg)))
+                cage, _ = glove_cage(pose)
+                inner = min(math.hypot(v.x - cx, v.z - cz) for v in cage if v.x > 0.02 and abs(v.y) < 0.05)
+                if inner >= radius + clearance:
+                    if inner <= radius + clearance + 0.0025:             # and the fingers touch it: a grip, not a fist
+                        best = (s, pose, Vector((cx, 0.0, cz)))
+                    break
+        _wraps[key] = best[1:]
+    return _wraps[key]
 
 
 def glove_cage(pose):
-    """Low-poly glove cage posed by forward kinematics; a subdivision modifier makes it smooth."""
-    curls, thumb = POSES[pose]
+    """Low-poly glove cage posed by forward kinematics; a subdivision modifier makes it smooth. pose: a POSES name or
+    (finger bends, thumb) as from wrap()."""
+    curls, thumb = POSES[pose] if isinstance(pose, str) else pose
     V, F = [], []
 
     def add(p):
@@ -638,9 +688,9 @@ def tube_rack(name, mats, count=7, location=(0, 0, 0), spacing=0.034, marked=Tru
     return root, tubes
 
 
-def lab_set(mats, seed=7):
-    """White bench, light gray walls, a shelf of reagent bottles and a rack of vials, all softly out of focus."""
-    rnd = random.Random(seed)
+def lab_set(mats, seed=None):
+    """The video's bench and walls (IDENTITY), a shelf of reagent bottles and a rack of vials, softly out of focus."""
+    rnd = random.Random(IDENTITY['seed'] if seed is None else seed)
     box('bench', (3.2, 1.1, 0.04), 0.006, [mats['bench']], location=(0, 0.2, -0.02))
     box('bench_front', (3.2, 0.02, 0.85), 0.004, [mat('cabinet', (0.88, 0.89, 0.91), 0.5)], location=(0, -0.36, -0.47))
     wall = box('wall', (4.0, 0.04, 2.0), 0, [mats['wall']], location=(0, 0.78, 0.6))
@@ -650,7 +700,7 @@ def lab_set(mats, seed=7):
     for key, color in (('cap_green', (0.25, 0.70, 0.45)), ('cap_yellow', (0.98, 0.78, 0.20)), ('cap_teal', (0.15, 0.65, 0.70))):
         mats.setdefault(key, mat(key, color, 0.4))
     # a soft lavender wall panel and a teal tip box add colour behind the action (always out of focus)
-    box('wall_panel', (2.2, 0.01, 0.55), 0.004, [mat('wall_panel', (0.80, 0.75, 0.94), 0.8)], location=(0.1, 0.755, 0.30))
+    box('wall_panel', (2.2, 0.01, 0.55), 0.004, [mat('wall_panel', IDENTITY['panel'], 0.8)], location=(0.1, 0.755, 0.30))
     box('tip_box', (0.12, 0.08, 0.05), 0.004, [mat('tip_box', (0.15, 0.62, 0.68), 0.35)], location=(-0.30, 0.40, 0.025))
     box('tip_tray', (0.11, 0.07, 0.006), 0.002, [mat('tip_tray', (0.98, 0.80, 0.22), 0.5)], location=(-0.30, 0.40, 0.053))
     x = -1.2
@@ -693,8 +743,10 @@ def studio_set(mats, cold=False):
     """Dark presentation stage for close-ups: a glossy navy floor, a navy-to-indigo gradient backdrop, and purple and
     cyan rim lights. The film alternates between this and the bright lab without changing any object, so it stays
     consistent but never looks the same shot after shot. cold=True is the icy variant for freezing."""
-    top, bottom = ((0.12, 0.34, 0.46), (0.03, 0.09, 0.14)) if cold else ((0.25, 0.19, 0.48), (0.05, 0.05, 0.14))
-    floor = (0.05, 0.09, 0.12) if cold else (0.07, 0.07, 0.14)
+    if cold:
+        top, bottom, floor = (0.12, 0.34, 0.46), (0.03, 0.09, 0.14), (0.05, 0.09, 0.12)
+    else:                                           # the video's own stage colours (IDENTITY)
+        bottom, top, floor = IDENTITY['stage']
     box('stage', (4.0, 3.0, 0.04), 0, [mat('stage_cold' if cold else 'stage', floor, 0.32, coat=0.45)], location=(0, 0.6, -0.02))
     box('backdrop', (6.0, 0.04, 3.0), 0, [mat_gradient('backdrop_cold' if cold else 'backdrop', bottom, top)], location=(0, 1.4, 1.0))
     world = bpy.data.worlds.new('studio')

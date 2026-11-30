@@ -155,10 +155,11 @@ def droplet(name, parent, location, color='clear', r=0.0018):
     return d
 
 
-def grow(obj, keys):
-    """{frame: size} uniform scale keys (0 hides the object)."""
+def grow(obj, keys, flat=False):
+    """{frame: size} scale keys (0 hides the object). flat: a liquid spreading out grows wider but thinner, not taller."""
     for f, s in sorted(keys.items()):
-        obj.scale = (max(s, 0.0001),) * 3
+        s = max(s, 0.0001)
+        obj.scale = (s, s, s ** -0.5) if flat and s > 1.0 else (s, s, s)
         obj.keyframe_insert('scale', frame=f)
         obj.hide_render = s < 0.01
         obj.keyframe_insert('hide_render', frame=f)
@@ -185,11 +186,10 @@ def forceps(name):
 
 def microscope(name, location=(0, 0, 0)):
     """Stereo microscope: base with a lit stage, pillar, focus arm, head with two eyepieces. Returns (root, stage_z)."""
-    body = W.mat('scope_white', (0.93, 0.93, 0.92), 0.35, coat=0.3)
+    # a grey body and the black side of the stage plate, so a white dish on the stage stands out
+    body = W.mat('scope_white', (0.42, 0.44, 0.48), 0.35, coat=0.3)
     dark = W.mat('scope_dark', (0.12, 0.13, 0.15), 0.4)
-    glow = W.mat('scope_light', (1.0, 0.98, 0.92), 0.3)
-    glow.node_tree.nodes['Principled BSDF'].inputs['Emission Color'].default_value = W.lin((1.0, 0.97, 0.9))
-    glow.node_tree.nodes['Principled BSDF'].inputs['Emission Strength'].default_value = 2.5
+    glow = W.mat('scope_light', (0.08, 0.08, 0.09), 0.25, coat=0.5)
     root = W.link(bpy.data.objects.new(name, None))
     root.location = location
     W.box(name + '_base', (0.15, 0.17, 0.028), 0.004, [body], root, (0, 0.01, 0.014))
@@ -384,7 +384,10 @@ def wick_buffer(mats, p, st):
     frames = st['frames']
     f = lambda s: at(frames, s)
     where = st.get('worms_at') if st.get('worms_at') in ('S', 'spread') else 'S'
-    d = dish('plate', mats, lid=False, st=st, frames=frames, worms_at=where)
+    base = 0.0
+    if p['microscope']:                 # the microscope stands on the bench and the plate sits on its lit stage
+        _, base = microscope('scope', (0.0, 0.0, 0.0))
+    d = dish('plate', mats, lid=False, st=st, frames=frames, worms_at=where, location=(0, 0, base))
     x, y = POINTS['S'] if where == 'S' else (0.004, 0.0)
     drop = droplet('excess', d['root'], (x, y, AGAR_TOP), 'clear', r=0.0028)
     grow(drop, {1: 1.0, f(0.40): 1.0, f(0.62): 0.25, frames: 0.2})
@@ -393,14 +396,13 @@ def wick_buffer(mats, p, st):
     tool.parent = tissue
     tool.location = (0.0, 0.010, 0.0)
     tool.rotation_euler = (math.radians(-60), 0, 0)
-    touch = Vector((x + 0.0035, y - 0.001, AGAR_TOP + 0.004))
+    touch = Vector((x + 0.0035, y - 0.001, base + AGAR_TOP + 0.004))
     ease_keys(tissue, {1: touch + Vector((0.04, -0.03, 0.06)), f(0.25): touch + Vector((0, 0, 0.01)), f(0.35): touch,
                        f(0.65): touch, f(0.78): touch + Vector((0.02, -0.02, 0.04)), frames: touch + Vector((0.05, -0.05, 0.08))})
-    if p['microscope']:
-        microscope('scope', (0.0, 0.03, -0.0295))
-    pts = DISH_CORNERS + [(x + 0.03, y - 0.02, 0.05)]
-    camera_keys({1: fit(pts, -110, 40, 45.0, 1.15), frames: fit(DISH_CORNERS, -95, 55, 55.0, 1.1)}, lens=55.0, fstop=5.6)
-    return dict(frames=frames, meta=dict(anchor_xy=tracked([(x, y - 0.006, AGAR_TOP)], frames)))
+    corners = [(cx, cy, cz + base) for cx, cy, cz in DISH_CORNERS]
+    pts = corners + [(x + 0.03, y - 0.02, base + 0.05)]
+    camera_keys({1: fit(pts, -110, 40, 45.0, 1.15), frames: fit(corners, -95, 55, 55.0, 1.1)}, lens=55.0, fstop=5.6)
+    return dict(frames=frames, meta=dict(anchor_xy=tracked([(x, y - 0.006, base + AGAR_TOP)], frames)))
 
 
 def seal_and_flip(mats, p, st):
@@ -417,15 +419,16 @@ def seal_and_flip(mats, p, st):
     for frame, s in ((1, 0.0001), (f(0.12), 0.0001), (f(0.50), 1.0), (frames, 1.0)):
         band.scale = (1.0, 1.0, s)
         band.keyframe_insert('scale', frame=frame)
-    strip = W.box('parafilm_strip', (0.006, 0.0004, 0.05), 0.0, [film], None, (0, 0, 0))
+    strip = W.box('parafilm_strip', (0.006, 0.0004, 0.012), 0.0, [film], None, (0, 0, 0))   # band height, on the rim
     for i, frame in enumerate(range(f(0.12), f(0.52) + 1, max(1, (f(0.52) - f(0.12)) // 8))):
         a = math.radians(-90 + i * 45)
-        strip.location = (math.cos(a) * (R_DISH + 0.004), math.sin(a) * (R_DISH + 0.004), H_DISH)
+        strip.location = (math.cos(a) * (R_DISH + 0.004), math.sin(a) * (R_DISH + 0.004), H_DISH - 0.003)
         strip.rotation_euler = (0, 0, a + math.pi / 2)
         strip.keyframe_insert('location', frame=frame)
         strip.keyframe_insert('rotation_euler', frame=frame)
-    strip.location = (0.08, -0.08, 0.06)
-    strip.keyframe_insert('location', frame=f(0.62))
+    for frame, hidden in ((1, True), (f(0.12), False), (f(0.52) + 1, True)):     # shown only while it is wrapped on
+        strip.hide_render = hidden
+        strip.keyframe_insert('hide_render', frame=frame)
     pivot.rotation_mode = 'XYZ'
     for frame, a, z in ((1, 0, H_DISH / 2), (f(0.62), 0, H_DISH / 2), (f(0.72), 90, 0.045), (f(0.84), 180, H_DISH / 2 + 0.001),
                         (frames, 180, H_DISH / 2 + 0.001)):
@@ -450,7 +453,7 @@ def drop_on_lid(mats, p, st):
     lid_root.location = (0.03, -0.01, 0.0)
     W.mesh_object('lid_up', W.lathe('lid_up', lp, 72), [mats['clear']], lid_root)
     drop = droplet('odorant', lid_root, (0, 0, 0.0008), p['color'], r=0.0022)
-    grow(drop, {1: 0.0, f(0.25): 0.0, f(0.40): 1.0, f(0.55): 1.0, f(0.85): 4.2, frames: 4.2})
+    grow(drop, {1: 0.0, f(0.25): 0.0, f(0.40): 1.0, f(0.55): 1.0, f(0.85): 4.2, frames: 4.2}, flat=True)
     pip, plunger = pipette(mats)
     spot = Vector((0.03, -0.01, 0.004))
     ease_keys(pip, {1: spot + Vector((0.04, -0.05, 0.09)), f(0.15): spot + Vector((0, 0, 0.02)), f(0.25): spot,
@@ -459,7 +462,9 @@ def drop_on_lid(mats, p, st):
     lid_root.rotation_mode = 'XYZ'
     for frame, tx, rz in ((1, 0, 0), (f(0.55), 0, 0), (f(0.65), 12, 60), (f(0.75), -10, 140), (f(0.85), 8, 220), (frames, 0, 250)):
         lid_root.rotation_euler = (math.radians(tx), 0, math.radians(rz))
+        lid_root.location.z = (R_DISH + 0.0012) * math.sin(math.radians(abs(tx)))   # the low rim stays on the bench
         lid_root.keyframe_insert('rotation_euler', frame=frame)
+        lid_root.keyframe_insert('location', frame=frame)
     pts = [(-0.08, -0.01, 0.0), (0.065, -0.045, 0.0), (0.065, 0.05, 0.0), (0.03, -0.01, 0.06)]
     camera_keys({1: fit(pts, -100, 40, 45.0, 1.1), f(0.45): fit([(0.0, -0.045, 0.0), (0.06, 0.025, 0.0)], -95, 50, 55.0, 1.2),
                  frames: fit([(0.0, -0.045, 0.0), (0.06, 0.025, 0.0)], -95, 50, 55.0, 1.2)}, lens=55.0, fstop=6.0)

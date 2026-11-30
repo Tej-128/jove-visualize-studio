@@ -40,7 +40,7 @@ class Catalogue(unittest.TestCase):
         for name, frames in design.items():
             self.assertEqual(P.CATALOGUE[name]['design_frames'], frames, name)
         engine = ''.join((ENGINE / name).read_text(encoding='utf-8')
-                         for name in ('fly_assay.py', 'plate_assay.py', 'worm_assay.py', 'general.py'))
+                         for name in ('fly_assay.py', 'plate_assay.py', 'worm_assay.py', 'tube_chem.py', 'general.py'))
         for name in P.CATALOGUE:
             self.assertIn(f'{name}=', engine, f'{name} has no engine template')
 
@@ -278,6 +278,50 @@ class Overlays(unittest.TestCase):
         caption_bottom = y + 68 + A.font(22, bold=False).getbbox('Flies in each tube')[3]
         number_top = y + 142 - 8 - (A.font(22).getbbox('10')[3] - A.font(22).getbbox('10')[1])
         self.assertGreater(number_top - caption_bottom, 8)
+
+
+class Identity(unittest.TestCase):
+    def test_every_identity_exists_in_the_engine(self):
+        src = (ENGINE / 'world.py').read_text(encoding='utf-8')
+        block = src[src.index('IDENTITIES = {'):src.index('IDENTITY = IDENTITIES')]
+        self.assertEqual(set(re.findall(r"^    '(\w+)': dict\(", block, re.M)), set(P.IDENTITY_NAMES))
+
+    def test_the_same_video_keeps_its_look_and_recent_looks_are_avoided(self):
+        first = P.choose_identity('video-a')
+        self.assertEqual(first, P.choose_identity('video-a'))                     # re-runs match
+        self.assertNotEqual(P.choose_identity('video-a', avoid=[first]), first)
+        recent = list(P.IDENTITY_NAMES[:5])
+        self.assertEqual(P.choose_identity('video-b', avoid=recent), P.IDENTITY_NAMES[5])
+        self.assertIn(P.choose_identity('video-c', avoid=P.IDENTITY_NAMES), P.IDENTITY_NAMES)   # all used: still one
+        looks = {P.choose_identity(f'video-{i}') for i in range(40)}
+        self.assertEqual(looks, set(P.IDENTITY_NAMES))                            # keys spread over every look
+
+
+class IdentityRecord(unittest.TestCase):
+    def test_a_video_look_is_recorded_and_read_back_newest_last(self):
+        from animation import studio_job as S
+
+        class Store:
+            def __init__(self):
+                self.files = {}
+
+            def children(self, folder_id):
+                return [{'id': name, 'name': name} for name in self.files]
+
+            def download(self, file_id, dest):
+                Path(dest).write_bytes(self.files[file_id])
+
+            def upload(self, path, folder_id):
+                self.files[Path(path).name] = Path(path).read_bytes()
+
+        store = Store()
+        with TemporaryDirectory() as tmp:
+            self.assertEqual(S.video_identities(store, 'out', tmp), {})
+            for key, look in (('k1', 'sand'), ('k2', 'teal'), ('k1', 'sand')):
+                plan = Path(tmp) / 'plan.json'
+                plan.write_text(json.dumps({'identity': look}), encoding='utf-8')
+                S.remember_identity(store, 'out', tmp, key, plan)
+            self.assertEqual(list(S.video_identities(store, 'out', tmp).items()), [('k2', 'teal'), ('k1', 'sand')])
 
 
 if __name__ == '__main__':

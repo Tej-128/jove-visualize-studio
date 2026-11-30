@@ -25,10 +25,13 @@ import bpy  # noqa: E402
 import fly_assay  # noqa: E402
 import general  # noqa: E402
 import plate_assay  # noqa: E402
+import qa  # noqa: E402
+import tube_chem  # noqa: E402
 import worm_assay  # noqa: E402
 import world as W  # noqa: E402
 
-TEMPLATES = {**fly_assay.TEMPLATES, **plate_assay.TEMPLATES, **worm_assay.TEMPLATES, **general.TEMPLATES}
+TEMPLATES = {**fly_assay.TEMPLATES, **plate_assay.TEMPLATES, **worm_assay.TEMPLATES, **tube_chem.TEMPLATES,
+             **general.TEMPLATES}
 
 
 def gpu_device(kind_order=('OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL')):
@@ -75,12 +78,14 @@ def main():
     p.add_argument('--frames', default='', help='comma list of shot frames to render instead of the animation')
     p.add_argument('--jpeg', action='store_true')
     p.add_argument('--meta-only', action='store_true', help='build the scene and write meta.json, no rendering')
+    p.add_argument('--no-qa', action='store_true', help='skip the quality checks (qa.py) before rendering')
     a = p.parse_args(sys.argv[sys.argv.index('--') + 1:])
 
     plan = json.loads(a.plan.read_text(encoding='utf-8'))
     want = a.step if not a.step.isdigit() else f'{int(a.step):02d}'
     step = next(s for s in plan['steps'] if s.get('id', f"{s['step']:02d}") in (want, a.step))
     t0 = time.time()
+    W.IDENTITY = W.IDENTITIES.get(plan.get('identity'), W.IDENTITIES['slate'])     # the video's own look
     mats = W.reset()
     w, h = (int(x) for x in a.res.split('x'))
     W.render_settings(a.engine, (w, h), a.samples, motion_blur=bool(step.get('motion_blur')))
@@ -90,14 +95,7 @@ def main():
     W.set_look(mats, step['look'])
     built = TEMPLATES[step['template']](mats, step['params'], state)
     design, frames = built['frames'], step['frames']
-    scale = 1.0
     sc = bpy.context.scene
-    if design and design != frames:
-        target = max(0.6, min(1.6, frames / design))
-        sc.render.frame_map_old = design
-        sc.render.frame_map_new = max(1, round(design * target))
-        scale = sc.render.frame_map_new / design
-    sc.frame_start, sc.frame_end, sc.frame_step = 1, frames, max(1, a.every)
     device = 'EEVEE'
     if a.engine == 'cycles':
         found = gpu_device() if a.device != 'cpu' else ''
@@ -110,13 +108,26 @@ def main():
                 sc.cycles.denoising_use_gpu = True
         device = found or 'CPU'
         sc.render.use_persistent_data = True
+    record = None
+    if not a.no_qa:                     # quality checks (and the sleeve repair) on the scene as built, before time scaling
+        t = time.time()
+        record = qa.review(design, built.get('meta'), every=4, render_contrast=a.engine == 'cycles')
+        print(f"QA step {a.step}: {'passed' if record['passed'] else 'PROBLEMS: ' + '; '.join(record['problems'])} "
+              f"({time.time() - t:.1f}s)", flush=True)
+    scale = 1.0
+    if design and design != frames:
+        target = max(0.6, min(1.6, frames / design))
+        sc.render.frame_map_old = design
+        sc.render.frame_map_new = max(1, round(design * target))
+        scale = sc.render.frame_map_new / design
+    sc.frame_start, sc.frame_end, sc.frame_step = 1, frames, max(1, a.every)
     if a.jpeg:
         sc.render.image_settings.file_format = 'JPEG'
         sc.render.image_settings.quality = 92
     a.out.mkdir(parents=True, exist_ok=True)
     meta = fit_meta(built['meta'], design, frames, scale)
     (a.out / 'meta.json').write_text(json.dumps(dict(step=step['step'], id=step.get('id'), template=step['template'], frames=frames, design=design,
-                                                     scale=round(scale, 4), **meta)), encoding='utf-8')
+                                                     scale=round(scale, 4), qa=record, **meta)), encoding='utf-8')
     print(f'BUILT step {a.step} ({step["template"]}): {frames} frames, design {design}, scale {scale:.3f}, '
           f'{time.time() - t0:.1f}s, {device}', flush=True)
     if a.meta_only:
@@ -138,4 +149,5 @@ def main():
           flush=True)
 
 
-main()
+if __name__ == '__main__':                                  # Blender runs -P scripts as __main__; check_hands imports
+    main()
